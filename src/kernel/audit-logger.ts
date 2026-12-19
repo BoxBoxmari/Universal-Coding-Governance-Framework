@@ -92,6 +92,12 @@ export class AuditLogger {
     const started = Date.now();
     const waitArray = new Int32Array(new SharedArrayBuffer(4));
     const token = `${process.pid}-${Date.now()}-${randomUUID()}`;
+    const waitOrTimeout = (): void => {
+      if (Date.now() - started > LOCK_WAIT_MS) {
+        throw new Error(`Audit log lock timeout after ${LOCK_WAIT_MS}ms: ${this.lockPath}`);
+      }
+      Atomics.wait(waitArray, 0, 0, 10);
+    };
     let fd: number | null = null;
     while (fd === null) {
       try {
@@ -120,7 +126,8 @@ export class AuditLogger {
         try {
           stat = fs.statSync(this.lockPath);
         } catch {
-          // Lock disappeared between open and stat: retry immediately.
+          // Lock disappeared between open and stat: retry with timeout/backoff.
+          waitOrTimeout();
           continue;
         }
         const info = parseLockInfo(readTextOrNull(this.lockPath));
@@ -131,6 +138,7 @@ export class AuditLogger {
           try {
             latestStat = fs.statSync(this.lockPath);
           } catch {
+            waitOrTimeout();
             continue;
           }
           const latestInfo = parseLockInfo(readTextOrNull(this.lockPath));
@@ -141,12 +149,10 @@ export class AuditLogger {
               // another waiter may have reclaimed it
             }
           }
+          waitOrTimeout();
           continue;
         }
-        if (Date.now() - started > LOCK_WAIT_MS) {
-          throw new Error(`Audit log lock timeout after ${LOCK_WAIT_MS}ms: ${this.lockPath}`);
-        }
-        Atomics.wait(waitArray, 0, 0, 10);
+        waitOrTimeout();
       }
     }
     try {

@@ -203,6 +203,29 @@ test("issue #1/#2: default sensitive paths, policy write refusal, exact impact m
           }),
         );
         assert.equal(allowed.status, "ok");
+
+        // Impact target case folding follows platform filesystem semantics.
+        await c2.callTool({
+          name: "ucgf_impact_check",
+          arguments: { targets: ["src/auth/ReviewCase.ts"] },
+        });
+        const caseVariant = parse2(
+          await c2.callTool({
+            name: "ucgf_safe_write",
+            arguments: {
+              path: "src/auth/reviewcase.ts",
+              content: "export const g = 1;\n",
+              create_only: true,
+              task_id: "approved",
+            },
+          }),
+        );
+        if (process.platform === "win32" || process.platform === "darwin") {
+          assert.equal(caseVariant.status, "ok");
+        } else {
+          assert.equal(caseVariant.status, "blocked");
+          assert.equal(caseVariant.error_code, "GOVERNANCE_PRECONDITION_FAILED");
+        }
       } finally {
         await c2.close();
       }
@@ -1132,7 +1155,7 @@ test("review fixes: Knowns defaults only tasks to draft; configs handle OpenCode
     fs.mkdirSync(path.join(tmp, ".codex"), { recursive: true });
     fs.writeFileSync(
       path.join(tmp, ".codex", "config.toml"),
-      '[mcp_servers.ucgf]\ncommand = "old-node"\nargs = ["old.js"]\n\n[[skills.config]]\nenabled = false\n\n[mcp_servers.other]\ncommand = "keep"\n',
+      '[mcp_servers."ucgf"]\ncommand = "old-node"\nargs = ["old.js"]\n\n[[skills.config]]\nenabled = false\n\n[mcp_servers.other]\ncommand = "keep"\n',
       "utf8",
     );
     knowns.writeHostConfigs("codex");
@@ -1140,6 +1163,7 @@ test("review fixes: Knowns defaults only tasks to draft; configs handle OpenCode
     const codex = fs.readFileSync(path.join(tmp, ".codex", "config.toml"), "utf8");
     assert.equal((codex.match(/^\[mcp_servers\.ucgf\]$/gm) ?? []).length, 1);
     assert.equal((codex.match(/^\[mcp_servers\.ucgf\.env\]$/gm) ?? []).length, 1);
+    assert.equal(codex.includes('mcp_servers."ucgf"'), false);
     assert.match(codex, /UCGF_WORKSPACE = /);
     assert.match(codex, /\[mcp_servers\.other\]\ncommand = "keep"/);
     assert.match(codex, /\[\[skills\.config\]\]\nenabled = false/);

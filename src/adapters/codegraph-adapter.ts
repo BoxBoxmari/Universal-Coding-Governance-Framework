@@ -68,7 +68,17 @@ function walkSourceFiles(
   }
 }
 
-function isInsideGitWorkTree(root: string): boolean {
+function isInsideGitWorkTree(
+  root: string,
+  probeCache?: Map<string, boolean>,
+): boolean {
+  // Fast path: a local `.git` entry (directory or worktree file) means Git
+  // discovery is unnecessary. Avoids a process spawn on every scan.
+  if (fs.existsSync(path.join(root, ".git"))) return true;
+  const cacheKey = path.resolve(root);
+  const cached = probeCache?.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let result = false;
   try {
     const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
       cwd: root,
@@ -78,10 +88,12 @@ function isInsideGitWorkTree(root: string): boolean {
       maxBuffer: 1024 * 1024,
       windowsHide: true,
     });
-    return out.trim() === "true";
+    result = out.trim() === "true";
   } catch {
-    return false;
+    result = false;
   }
+  probeCache?.set(cacheKey, result);
+  return result;
 }
 
 /**
@@ -91,12 +103,23 @@ function isInsideGitWorkTree(root: string): boolean {
  * recursed into so their sources stay indexed. Falls back to the directory walk
  * outside git (or if git is unavailable).
  */
-function listSourceFiles(root: string, prefix = ""): string[] {
-  if (isInsideGitWorkTree(root)) {
+function listSourceFiles(
+  root: string,
+  prefix = "",
+  probeCache?: Map<string, boolean>,
+): string[] {
+  if (isInsideGitWorkTree(root, probeCache)) {
     try {
       const out = execFileSync(
         "git",
-        ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        [
+          "ls-files",
+          "--cached",
+          "--others",
+          "--exclude-standard",
+          "--stage",
+          "-z",
+        ],
         {
           cwd: root,
           encoding: "utf8",
@@ -108,26 +131,29 @@ function listSourceFiles(root: string, prefix = ""): string[] {
       const files = new Set<string>();
       for (const raw of out.split("\0")) {
         if (!raw) continue;
-        const rel = normalizePosix(raw);
+        // Cached entries include `<mode> <oid> <stage>\t<path>`; untracked
+        // entries are emitted as plain paths. Mode 160000 is a gitlink entry.
+        const staged = raw.match(/^(\d{6}) [0-9a-f]+ [0-3]\t([\s\S]*)$/);
+        const rel = normalizePosix(staged ? staged[2]! : raw);
+        const isGitlink = staged?.[1] === "160000";
         if (rel.split("/").some((seg) => IGNORE_DIRS.has(seg))) continue;
         const abs = path.join(root, rel);
-        let stat: fs.Stats;
-        try {
-          stat = fs.statSync(abs);
-        } catch {
-          // tracked but deleted on disk: not part of the current index
-          continue;
-        }
-        if (stat.isDirectory()) {
+        if (isGitlink) {
           // Gitlink submodule: git ls-files emits one entry; recurse if initialized.
           if (fs.existsSync(path.join(abs, ".git"))) {
-            for (const subFile of listSourceFiles(abs, `${rel}/`)) {
+            for (const subFile of listSourceFiles(abs, `${rel}/`, probeCache)) {
               files.add(subFile);
             }
           }
           continue;
         }
-        if (!stat.isFile() || !SOURCE_EXTENSIONS.has(path.extname(rel))) continue;
+        if (!SOURCE_EXTENSIONS.has(path.extname(rel))) continue;
+        try {
+          if (!fs.statSync(abs).isFile()) continue;
+        } catch {
+          // tracked but deleted on disk: not part of the current index
+          continue;
+        }
         files.add(rel);
       }
       return [...files].sort().map((f) => prefix + f);
@@ -244,6 +270,7 @@ export class CodeGraphAdapter {
   private astEngine: "typescript-compiler-api" | "regex-fallback" = "regex-fallback";
   private files: string[] = [];
   private batchDepth = 0;
+  private gitProbeCache = new Map<string, boolean>();
 
   /**
    * issue #14: evaluate the freshness fingerprint ONCE per top-level request
@@ -281,7 +308,7 @@ export class CodeGraphAdapter {
   private ensureFreshIndex(currentGitSha: string | null): void {
     // Inside batch() the fingerprint was already evaluated for this request.
     if (this.batchDepth > 0) return;
-    const currentFiles = listSourceFiles(this.workspaceRoot);
+    const currentFiles = listSourceFiles(this.workspaceRoot, "", this.gitProbeCache);
     const currentFp = this.computeWorkingTreeFingerprint(currentFiles);
     if (
       this.files.length === 0 ||
@@ -301,7 +328,7 @@ export class CodeGraphAdapter {
     this.fileContents = new Map();
     this.astEngine = "regex-fallback";
 
-    this.files = listSourceFiles(this.workspaceRoot);
+    this.files = listSourceFiles(this.workspaceRoot, "", this.gitProbeCache);
     const fileSet = new Set(this.files);
 
     for (const rel of this.files) {

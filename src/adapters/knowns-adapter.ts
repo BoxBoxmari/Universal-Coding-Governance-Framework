@@ -18,6 +18,64 @@ export interface KnownsItem {
   path: string;
 }
 
+/**
+ * Parse a TOML dotted key path (bare, basic-quoted, or literal-quoted segments)
+ * so `[mcp_servers."ucgf"]` and `[mcp_servers.ucgf]` identify the same table.
+ */
+function parseTomlTablePath(raw: string): string[] | null {
+  const segments: string[] = [];
+  let i = 0;
+  const skipWs = (): void => {
+    while (i < raw.length && /\s/.test(raw[i]!)) i++;
+  };
+  while (i < raw.length) {
+    skipWs();
+    if (i >= raw.length) return null;
+    let seg = "";
+    const ch = raw[i]!;
+    if (ch === '"') {
+      i++;
+      let escaped = false;
+      let closed = false;
+      while (i < raw.length) {
+        const c = raw[i++]!;
+        if (escaped) {
+          if (c === "n") seg += "\n";
+          else if (c === "t") seg += "\t";
+          else if (c === "r") seg += "\r";
+          else seg += c;
+          escaped = false;
+        } else if (c === "\\") {
+          escaped = true;
+        } else if (c === '"') {
+          closed = true;
+          break;
+        } else {
+          seg += c;
+        }
+      }
+      if (!closed) return null;
+    } else if (ch === "'") {
+      i++;
+      const end = raw.indexOf("'", i);
+      if (end === -1) return null;
+      seg = raw.slice(i, end);
+      i = end + 1;
+    } else {
+      const m = raw.slice(i).match(/^[A-Za-z0-9_-]+/);
+      if (!m) return null;
+      seg = m[0]!;
+      i += seg.length;
+    }
+    segments.push(seg);
+    skipWs();
+    if (i >= raw.length) return segments;
+    if (raw[i] !== ".") return null;
+    i++;
+  }
+  return null;
+}
+
 function parseFrontmatterAndBody(content: string): {
   frontmatter: Record<string, string>;
   body: string;
@@ -326,8 +384,13 @@ export class KnownsAdapter {
           .trim()
           .match(/^(\[\[?)([^\[\]]+)(\]\]?)\s*(?:#.*)?$/);
         if (headerMatch && headerMatch[1]!.length === headerMatch[3]!.length) {
-          const table = headerMatch[2]!.trim();
-          skipping = table === "mcp_servers.ucgf" || table.startsWith("mcp_servers.ucgf.");
+          const table = parseTomlTablePath(headerMatch[2]!);
+          skipping = Boolean(
+            table &&
+              table.length >= 2 &&
+              table[0] === "mcp_servers" &&
+              table[1] === "ucgf",
+          );
         }
         if (!skipping) kept.push(line);
       }

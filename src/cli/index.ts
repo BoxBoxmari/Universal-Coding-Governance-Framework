@@ -384,14 +384,8 @@ switch (cmd) {
     // hardlink aliases, before touching the live database.
     const sameFile = (a: string, b: string): boolean => {
       if (!fs.existsSync(a) || !fs.existsSync(b)) return false;
-      const normalize = (p: string): string => {
-        const resolved = path.resolve(p);
-        return process.platform === "win32" || process.platform === "darwin"
-          ? resolved.toLowerCase()
-          : resolved;
-      };
       try {
-        if (normalize(fs.realpathSync(a)) === normalize(fs.realpathSync(b))) return true;
+        if (fs.realpathSync(a) === fs.realpathSync(b)) return true;
       } catch {
         // fall through to the inode comparison
       }

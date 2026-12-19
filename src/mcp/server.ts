@@ -272,8 +272,18 @@ export function createUcgfServer(workspaceRootInput?: string): {
               .listItems("task")
               .some((t) => t.id === args.task_id && allowedTaskStatuses.has(t.status ?? ""));
 
-          const normalizeTarget = (p: string) =>
-            p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+          const normalizeTarget = (p: string) => {
+            const normalized = p
+              .replace(/\\/g, "/")
+              .replace(/^\.\//, "")
+              .replace(/\/+$/, "");
+            // Match platform path-case semantics: Windows/macOS default case-
+            // insensitive, Linux exact. Avoids both cross-case bypass on Linux
+            // and false denials on case-insensitive filesystems.
+            return process.platform === "win32" || process.platform === "darwin"
+              ? normalized.toLowerCase()
+              : normalized;
+          };
           const impactCoversPath = (filesJson: string): boolean => {
             try {
               const parsed: unknown = JSON.parse(filesJson);
