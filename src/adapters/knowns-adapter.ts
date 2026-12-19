@@ -320,9 +320,13 @@ export class KnownsAdapter {
       const kept: string[] = [];
       let skipping = false;
       for (const line of existingText.split(/\r?\n/)) {
-        const headerMatch = line.trim().match(/^\[([^\]]+)\]\s*(?:#.*)?$/);
-        if (headerMatch) {
-          const table = headerMatch[1]!.trim();
+        // Recognize both `[table]` and `[[array.of.tables]]` headers, otherwise
+        // skipping the UCGF section would swallow unrelated sections after it.
+        const headerMatch = line
+          .trim()
+          .match(/^(\[\[?)([^\[\]]+)(\]\]?)\s*(?:#.*)?$/);
+        if (headerMatch && headerMatch[1]!.length === headerMatch[3]!.length) {
+          const table = headerMatch[2]!.trim();
           skipping = table === "mcp_servers.ucgf" || table.startsWith("mcp_servers.ucgf.");
         }
         if (!skipping) kept.push(line);

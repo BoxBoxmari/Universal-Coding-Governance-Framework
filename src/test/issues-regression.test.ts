@@ -1132,7 +1132,7 @@ test("review fixes: Knowns defaults only tasks to draft; configs handle OpenCode
     fs.mkdirSync(path.join(tmp, ".codex"), { recursive: true });
     fs.writeFileSync(
       path.join(tmp, ".codex", "config.toml"),
-      '[mcp_servers.ucgf]\ncommand = "old-node"\nargs = ["old.js"]\n\n[mcp_servers.other]\ncommand = "keep"\n',
+      '[mcp_servers.ucgf]\ncommand = "old-node"\nargs = ["old.js"]\n\n[[skills.config]]\nenabled = false\n\n[mcp_servers.other]\ncommand = "keep"\n',
       "utf8",
     );
     knowns.writeHostConfigs("codex");
@@ -1142,6 +1142,7 @@ test("review fixes: Knowns defaults only tasks to draft; configs handle OpenCode
     assert.equal((codex.match(/^\[mcp_servers\.ucgf\.env\]$/gm) ?? []).length, 1);
     assert.match(codex, /UCGF_WORKSPACE = /);
     assert.match(codex, /\[mcp_servers\.other\]\ncommand = "keep"/);
+    assert.match(codex, /\[\[skills\.config\]\]\nenabled = false/);
     assert.ok(!codex.includes("old-node"));
 
     // Empty config files are treated as {}.
