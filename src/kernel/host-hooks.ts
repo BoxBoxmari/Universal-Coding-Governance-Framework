@@ -14,6 +14,14 @@ const SENSITIVE_RE = [
   /\\.p12(\\s|"|'|$)/i,
   /(^|[\\\\/\\s"'=])\\.ssh([\\\\/\\s"']|$)/i,
   /(^|[\\\\/\\s"'=])\\.git[\\\\/](config|hooks|HEAD)(\\s|"|'|$)/i,
+  // Governance-protected paths: an agent must not disable or rewrite its own guard/policy.
+  /(^|[\\\\/\\s"'=])\\.claude[\\\\/]settings(\\.local)?\\.json(\\s|"|'|$)/i,
+  /(^|[\\\\/\\s"'=])\\.codex[\\\\/](hooks\\.json|config\\.toml)(\\s|"|'|$)/i,
+  /(^|[\\\\/\\s"'=])\\.ucgf[\\\\/](policy\\.json|hooks|audit|backups)/i,
+  /(^|[\\\\/\\s"'=])\\.knowns[\\\\/]tasks[\\\\/]/i,
+  /(^|[\\\\/\\s"'=])\\.mcp\\.json(\\s|"|'|$)/i,
+  /(^|[\\\\/\\s"'=])\\.cursor[\\\\/]mcp\\.json(\\s|"|'|$)/i,
+  /(^|[\\\\/\\s"'=])opencode\\.jsonc?(\\s|"|'|$)/i,
 ];
 
 function collectPaths(obj, acc = []) {
@@ -52,8 +60,13 @@ const commandStr =
       : null;
 
 if (commandStr) {
-  if (/--no-verify\\b/i.test(commandStr)) {
-    console.error("[ucgf-guard] BLOCKED --no-verify bypass attempt in shell command");
+  // issue #7: cover --no-verify, its short form 'git commit -n', and hooksPath overrides.
+  if (
+    /--no-verify\\b/i.test(commandStr) ||
+    /\\bgit\\b[^\\n]*\\bcommit\\b[^\\n]*\\s-n\\b/i.test(commandStr) ||
+    /\\bcore\\.hooksPath\\b/i.test(commandStr)
+  ) {
+    console.error("[ucgf-guard] BLOCKED hook bypass attempt in shell command");
     process.exit(2);
   }
   for (const re of SENSITIVE_RE) {
@@ -96,6 +109,46 @@ for (const candidate of candidates) {
 process.exit(0);
 `;
 
+function readJsonObjectConfig(filePath: string): Record<string, unknown> {
+  if (!fs.existsSync(filePath)) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    // issue #7: never reset an unparseable user config to {} (loses all settings).
+    throw new Error(
+      `Refusing to overwrite unparseable config ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Refusing to overwrite non-object config ${filePath}`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * issue #7: merge the UCGF PreToolUse guard into existing hooks instead of
+ * replacing the whole array. Entries previously installed by UCGF (they
+ * reference pre-tool-guard.mjs) are replaced in place, everything else stays.
+ */
+function mergePreToolUseGuard(
+  existing: Record<string, unknown>,
+  matcher: string,
+  command: string,
+): void {
+  const hooks = (existing.hooks as Record<string, unknown> | undefined) ?? {};
+  const current = Array.isArray(hooks.PreToolUse) ? (hooks.PreToolUse as unknown[]) : [];
+  const others = current.filter((entry) => {
+    try {
+      return !JSON.stringify(entry).includes("pre-tool-guard.mjs");
+    } catch {
+      return true;
+    }
+  });
+  hooks.PreToolUse = [...others, { matcher, hooks: [{ type: "command", command }] }];
+  existing.hooks = hooks;
+}
+
 export function installHostHooks(
   workspaceRoot: string,
   host: "all" | "claude" | "codex" = "all",
@@ -111,22 +164,8 @@ export function installHostHooks(
   if (host === "all" || host === "claude") {
     const claudeSettingsPath = path.join(workspaceRoot, ".claude", "settings.json");
     fs.mkdirSync(path.dirname(claudeSettingsPath), { recursive: true });
-    let existing: Record<string, unknown> = {};
-    if (fs.existsSync(claudeSettingsPath)) {
-      try {
-        existing = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8")) as Record<string, unknown>;
-      } catch {
-        existing = {};
-      }
-    }
-    const hooks = (existing.hooks as Record<string, unknown> | undefined) ?? {};
-    hooks["PreToolUse"] = [
-      {
-        matcher: "Write|Edit|MultiEdit|Bash|PowerShell",
-        hooks: [{ type: "command", command }],
-      },
-    ];
-    existing.hooks = hooks;
+    const existing = readJsonObjectConfig(claudeSettingsPath);
+    mergePreToolUseGuard(existing, "Write|Edit|MultiEdit|Bash|PowerShell", command);
     fs.writeFileSync(claudeSettingsPath, JSON.stringify(existing, null, 2) + "\n", "utf8");
     configsWritten.push(".claude/settings.json");
   }
@@ -134,22 +173,12 @@ export function installHostHooks(
   if (host === "all" || host === "codex") {
     const codexHooksPath = path.join(workspaceRoot, ".codex", "hooks.json");
     fs.mkdirSync(path.dirname(codexHooksPath), { recursive: true });
-    let existing: Record<string, unknown> = {};
-    if (fs.existsSync(codexHooksPath)) {
-      try {
-        existing = JSON.parse(fs.readFileSync(codexHooksPath, "utf8")) as Record<string, unknown>;
-      } catch {
-        existing = {};
-      }
-    }
-    const hooks = (existing.hooks as Record<string, unknown> | undefined) ?? {};
-    hooks["PreToolUse"] = [
-      {
-        matcher: "Write|Edit|MultiEdit|apply_patch|write_file|edit_file|Bash|PowerShell|shell",
-        hooks: [{ type: "command", command }],
-      },
-    ];
-    existing.hooks = hooks;
+    const existing = readJsonObjectConfig(codexHooksPath);
+    mergePreToolUseGuard(
+      existing,
+      "Write|Edit|MultiEdit|apply_patch|write_file|edit_file|Bash|PowerShell|shell",
+      command,
+    );
     fs.writeFileSync(codexHooksPath, JSON.stringify(existing, null, 2) + "\n", "utf8");
     configsWritten.push(".codex/hooks.json");
   }

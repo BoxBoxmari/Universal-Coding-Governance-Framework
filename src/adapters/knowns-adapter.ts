@@ -62,7 +62,8 @@ export class KnownsAdapter {
         kind,
         title: fm.title ?? path.basename(file, ".md"),
         entity_key: fm.entity_key,
-        status: fm.status ?? "active",
+        // A task without an explicit status must NOT look approved: default to `draft`.
+        status: fm.status ?? "draft",
         valid_at: fm.valid_at,
         body,
         path: path.relative(this.workspaceRoot, abs).replace(/\\/g, "/"),
@@ -122,13 +123,15 @@ export class KnownsAdapter {
     const dir = path.join(this.knownsRoot, folderName);
     fs.mkdirSync(dir, { recursive: true });
     const absPath = path.join(dir, `${safeId}.md`);
+    // Frontmatter is line-oriented: collapse CR/LF so a value cannot inject extra keys.
+    const fmValue = (v: string) => v.replace(/[\r\n]+/g, " ").trim();
     const lines = [
       "---",
       `id: ${safeId}`,
-      `title: ${params.title}`,
-      ...(params.entity_key ? [`entity_key: ${params.entity_key}`] : []),
-      `status: ${params.status ?? "active"}`,
-      `valid_at: ${params.valid_at ?? new Date().toISOString()}`,
+      `title: ${fmValue(params.title)}`,
+      ...(params.entity_key ? [`entity_key: ${fmValue(params.entity_key)}`] : []),
+      `status: ${fmValue(params.status ?? "draft")}`,
+      `valid_at: ${fmValue(params.valid_at ?? new Date().toISOString())}`,
       "---",
       "",
       params.body.trim(),
@@ -206,44 +209,65 @@ export class KnownsAdapter {
    */
   public writeHostConfigs(host: "all" | "claude" | "cursor" | "codex" | "opencode"): string[] {
     const serverScript = path.resolve(INSTALLATION_ROOT, "dist/mcp/server.js");
-    const serverEntry = {
-      command: "node",
-      args: [serverScript],
-      env: { UCGF_WORKSPACE: path.resolve(this.workspaceRoot) },
-    };
+    const serverArgs = [serverScript];
+    const workspaceEnv = { UCGF_WORKSPACE: path.resolve(this.workspaceRoot) };
 
     const written: string[] = [];
-    const writeJson = (relPath: string, key: string) => {
+    const readExistingConfig = (target: string): Record<string, unknown> => {
+      if (!fs.existsSync(target)) return {};
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(fs.readFileSync(target, "utf8"));
+      } catch (err) {
+        // issue #7: never replace an unparseable config with {}.
+        throw new Error(
+          `Refusing to overwrite unparseable config ${target}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(`Refusing to overwrite non-object config ${target}`);
+      }
+      return parsed as Record<string, unknown>;
+    };
+    const writeJson = (relPath: string, key: string, makeEntry: () => unknown) => {
       const target = path.join(this.workspaceRoot, relPath);
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      let existing: Record<string, unknown> = {};
-      if (fs.existsSync(target)) {
-        try {
-          existing = JSON.parse(fs.readFileSync(target, "utf8")) as Record<string, unknown>;
-        } catch {
-          existing = {};
-        }
-      }
+      const existing = readExistingConfig(target);
       const servers = (existing[key] as Record<string, unknown> | undefined) ?? {};
-      servers["ucgf"] = serverEntry;
+      servers["ucgf"] = makeEntry();
       existing[key] = servers;
       fs.writeFileSync(target, JSON.stringify(existing, null, 2) + "\n", "utf8");
       written.push(relPath);
     };
 
     if (host === "all" || host === "claude") {
-      writeJson(".mcp.json", "mcpServers");
+      writeJson(".mcp.json", "mcpServers", () => ({
+        command: "node",
+        args: serverArgs,
+        env: workspaceEnv,
+      }));
     }
     if (host === "all" || host === "cursor") {
-      writeJson(".cursor/mcp.json", "mcpServers");
+      writeJson(".cursor/mcp.json", "mcpServers", () => ({
+        command: "node",
+        args: serverArgs,
+        env: workspaceEnv,
+      }));
     }
     if (host === "all" || host === "opencode") {
-      writeJson("opencode.json", "mcp");
+      // OpenCode local MCP servers use `command: string[]`, `type: "local"`,
+      // `enabled` and `environment` (not `args`/`env`).
+      writeJson("opencode.json", "mcp", () => ({
+        type: "local",
+        command: ["node", serverScript],
+        enabled: true,
+        environment: workspaceEnv,
+      }));
     }
     if (host === "all" || host === "codex") {
       const target = path.join(this.workspaceRoot, ".codex", "config.toml");
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      const block = `\n[mcp_servers.ucgf]\ncommand = "node"\nargs = [${JSON.stringify(serverEntry.args[0])}]\n`;
+      const block = `\n[mcp_servers.ucgf]\ncommand = "node"\nargs = [${JSON.stringify(serverArgs[0])}]\n\n[mcp_servers.ucgf.env]\nUCGF_WORKSPACE = ${JSON.stringify(path.resolve(this.workspaceRoot))}\n`;
       if (!fs.existsSync(target)) {
         fs.writeFileSync(target, block.trimStart(), "utf8");
       } else {

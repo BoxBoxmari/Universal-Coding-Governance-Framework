@@ -55,5 +55,6 @@ test("runDeterministicBenchmark runs 10-task local harness and reports honest sc
   assert.equal(report.task_count, 10);
   assert.equal(report.treatment_pass_rate, 1);
   assert.equal(report.external_host_runs, "NOT_EXECUTED_REQUIRES_HOST_ACCOUNT");
+  assert.equal(report.baseline_status, "NOT_MEASURED");
   assert.ok(report.p95_latency_ms >= report.p50_latency_ms);
 });

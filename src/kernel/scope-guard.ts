@@ -23,7 +23,9 @@ export function matchGlob(relPath: string, pattern: string): boolean {
     .replace(/\?/g, "[^/]")
     .replace(/\u0000/g, "(?:.*/)?")
     .replace(/\u0001/g, ".*");
-  const regex = new RegExp(`^${escaped}$`, process.platform === "win32" ? "i" : "");
+  // Always case-insensitive: macOS (APFS) and Windows resolve `.ENV` to `.env`,
+  // so a platform-dependent flag is a real bypass, not a cosmetic difference.
+  const regex = new RegExp(`^${escaped}$`, "i");
   return regex.test(target);
 }
 

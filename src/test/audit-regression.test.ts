@@ -85,15 +85,36 @@ test("UCGF-002 & UCGF-004: `ucgf serve` starts MCP server and enforces HIGH_RISK
     assert.equal(blocked.error_code, "GOVERNANCE_PRECONDITION_FAILED");
     assert.equal(fs.existsSync(path.join(tmp, "src/auth/login.ts")), false);
 
-    // After impact_check -> ALLOWED
+    // issue #1: impact_check alone is self-service and must NOT authorize HIGH_RISK
     await client.callTool({
       name: "ucgf_impact_check",
       arguments: { targets: ["src/auth/login.ts"] },
     });
-    const allowed = parse(
+    const impactOnly = parse(
       await client.callTool({
         name: "ucgf_safe_write",
         arguments: { path: "src/auth/login.ts", content: "export const a = 1;\n", create_only: true },
+      }),
+    );
+    assert.equal(impactOnly.status, "blocked");
+    assert.equal(impactOnly.error_code, "GOVERNANCE_PRECONDITION_FAILED");
+
+    // A valid approved task + revision-bound impact_check -> ALLOWED
+    fs.mkdirSync(path.join(tmp, ".knowns", "tasks"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, ".knowns", "tasks", "t1.md"),
+      "---\nid: t1\ntitle: Auth change\nstatus: approved\n---\n",
+      "utf8",
+    );
+    const allowed = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: {
+          path: "src/auth/login.ts",
+          content: "export const a = 1;\n",
+          create_only: true,
+          task_id: "t1",
+        },
       }),
     );
     assert.equal(allowed.status, "ok");
@@ -404,6 +425,13 @@ test("POST-001-b: a stale (different-revision) impact_check does not authorize a
     "utf8",
   );
 
+  fs.mkdirSync(path.join(tmp, ".knowns", "tasks"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, ".knowns", "tasks", "auth_task.md"),
+    "---\nid: auth_task\ntitle: Auth change\nstatus: approved\n---\n",
+    "utf8",
+  );
+
   // Pre-seed an impact_check event bound to a DIFFERENT (stale) git revision.
   const seededDb = new MemoryStore(path.join(tmp, ".ucgf", "ucgf.db"));
   seededDb.recordEvent({
@@ -440,6 +468,7 @@ test("POST-001-b: a stale (different-revision) impact_check does not authorize a
           path: "src/auth/guard.ts",
           content: "export const g = 1;\n",
           create_only: true,
+          task_id: "auth_task",
         },
       }),
     );
@@ -459,6 +488,7 @@ test("POST-001-b: a stale (different-revision) impact_check does not authorize a
           path: "src/auth/guard.ts",
           content: "export const g = 1;\n",
           create_only: true,
+          task_id: "auth_task",
         },
       }),
     );

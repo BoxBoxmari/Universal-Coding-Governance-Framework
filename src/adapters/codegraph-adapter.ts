@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { parseTsWithAst, type AstDiagnostic } from "./ts-ast-engine.js";
@@ -27,6 +28,12 @@ const IGNORE_DIRS = new Set([
   ".opencode",
   "__pycache__",
   "target",
+  ".venv",
+  "venv",
+  "vendor",
+  "build",
+  "coverage",
+  ".next",
 ]);
 
 const TS_IMPORT_RE =
@@ -54,6 +61,47 @@ function walkSourceFiles(root: string, dir: string, acc: string[]): void {
       acc.push(normalizePosix(path.relative(root, path.join(dir, entry.name))));
     }
   }
+}
+
+/**
+ * issue #14: honor `.gitignore` when the workspace is a git repository by
+ * asking git for tracked + untracked non-ignored files. Falls back to the
+ * directory walk outside git (or if git is unavailable).
+ */
+function listSourceFiles(root: string): string[] {
+  if (fs.existsSync(path.join(root, ".git"))) {
+    try {
+      const out = execFileSync(
+        "git",
+        ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        {
+          cwd: root,
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+          timeout: 30_000,
+          windowsHide: true,
+        },
+      );
+      const files = new Set<string>();
+      for (const raw of out.split("\0")) {
+        if (!raw) continue;
+        const rel = normalizePosix(raw);
+        if (!SOURCE_EXTENSIONS.has(path.extname(rel))) continue;
+        if (rel.split("/").some((seg) => IGNORE_DIRS.has(seg))) continue;
+        try {
+          if (fs.statSync(path.join(root, rel)).isFile()) files.add(rel);
+        } catch {
+          // tracked but deleted on disk: not part of the current index
+        }
+      }
+      return [...files].sort();
+    } catch {
+      // fall back to filesystem walk
+    }
+  }
+  const acc: string[] = [];
+  walkSourceFiles(root, root, acc);
+  return acc.sort();
 }
 
 function resolveRelativeImport(
@@ -159,6 +207,24 @@ export class CodeGraphAdapter {
   private fileContents = new Map<string, string>();
   private astEngine: "typescript-compiler-api" | "regex-fallback" = "regex-fallback";
   private files: string[] = [];
+  private batchDepth = 0;
+
+  /**
+   * issue #14: evaluate the freshness fingerprint ONCE per top-level request
+   * instead of once per getter call (context_brief with N targets used to hash
+   * the whole tree N+ times). Full-content hashing is kept deliberately: P1-A
+   * requires a same-size, same-mtime edit to invalidate the index, which an
+   * mtime/size stat cache would miss.
+   */
+  public batch<T>(currentGitSha: string | null, fn: () => T): T {
+    if (this.batchDepth === 0) this.ensureFreshIndex(currentGitSha);
+    this.batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.batchDepth -= 1;
+    }
+  }
 
   constructor(private readonly workspaceRoot: string) {}
 
@@ -177,8 +243,9 @@ export class CodeGraphAdapter {
   }
 
   private ensureFreshIndex(currentGitSha: string | null): void {
-    const currentFiles: string[] = [];
-    walkSourceFiles(this.workspaceRoot, this.workspaceRoot, currentFiles);
+    // Inside batch() the fingerprint was already evaluated for this request.
+    if (this.batchDepth > 0) return;
+    const currentFiles = listSourceFiles(this.workspaceRoot);
     const currentFp = this.computeWorkingTreeFingerprint(currentFiles);
     if (
       this.files.length === 0 ||
@@ -198,7 +265,7 @@ export class CodeGraphAdapter {
     this.fileContents = new Map();
     this.astEngine = "regex-fallback";
 
-    walkSourceFiles(this.workspaceRoot, this.workspaceRoot, this.files);
+    this.files = listSourceFiles(this.workspaceRoot);
     const fileSet = new Set(this.files);
 
     for (const rel of this.files) {

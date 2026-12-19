@@ -16,7 +16,7 @@ import { buildWindowsOfflineBundle, generateSbomAndLicenseAudit } from "../ops/r
 import { runStressTest } from "../ops/stress-test.js";
 import { runUatAndAb } from "../ops/uat-ab.js";
 import { runVerifyGate } from "../verifier/verify-gate.js";
-import type { RiskProfile } from "../contracts/types.js";
+import { RiskProfileSchema, type RiskProfile } from "../contracts/types.js";
 
 const root = path.resolve(process.env.UCGF_WORKSPACE ?? process.cwd());
 const installationRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -40,7 +40,23 @@ function ensureInit() {
           workspace_root: ".",
           offline_only: true,
           token_budget_default: 2000,
-          sensitive_paths: [".env", ".env.*", "*.pem", "*.key", "*.p12", ".git/**", "**/.ssh/**"],
+          sensitive_paths: [
+            ".env",
+            ".env.*",
+            "*.pem",
+            "*.key",
+            "*.p12",
+            ".git/**",
+            "**/.ssh/**",
+            ".ucgf/**",
+            ".knowns/tasks/**",
+            ".claude/**",
+            ".codex/**",
+            ".cursor/**",
+            ".github/**",
+            ".mcp.json",
+            "opencode.json",
+          ],
           risk_rules: [
             { profile: "CRITICAL", patterns: ["infra/**", "deploy/**", "security/**", "**/*.sql"] },
             { profile: "HIGH_RISK", patterns: ["**/auth/**", "**/payment/**", "**/crypto/**", "package.json", "tsconfig.json", ".ucgf/**"] },
@@ -67,6 +83,31 @@ function ensureInit() {
       "utf8",
     );
   }
+  // issue #10: keep UCGF runtime artifacts out of git status so `ucgf init`
+  // does not turn every verify into HIGH_RISK and memory writes do not change
+  // the workspace snapshot. `policy.json` stays tracked/visible on purpose.
+  const gitignorePath = path.join(root, ".gitignore");
+  const marker = "# UCGF runtime artifacts (managed by ucGF)";
+  const runtimeEntries = [
+    ".ucgf/ucgf.db",
+    ".ucgf/ucgf.db-wal",
+    ".ucgf/ucgf.db-shm",
+    ".ucgf/evidence/",
+    ".ucgf/audit/",
+    ".ucgf/backups/",
+    ".ucgf/release/",
+    ".ucgf/hooks/",
+  ];
+  const currentIgnore = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, "utf8") : "";
+  if (!currentIgnore.includes(marker)) {
+    const prefix = currentIgnore.length > 0 && !currentIgnore.endsWith("\n") ? "\n" : "";
+    const spacer = currentIgnore.length > 0 ? "\n" : "";
+    fs.writeFileSync(
+      gitignorePath,
+      `${currentIgnore}${prefix}${spacer}${marker}\n${runtimeEntries.join("\n")}\n`,
+      "utf8",
+    );
+  }
   const db = new MemoryStore(path.join(ucgfDir, "ucgf.db"));
   db.close();
 }
@@ -86,8 +127,13 @@ switch (cmd) {
       | "codex"
       | "opencode";
     const knowns = new KnownsAdapter(root);
-    const written = knowns.writeHostConfigs(hostArg);
-    printJson({ status: "ok", host: hostArg, configs_written: written });
+    try {
+      const written = knowns.writeHostConfigs(hostArg);
+      printJson({ status: "ok", host: hostArg, configs_written: written });
+    } catch (err) {
+      console.error(`[ucgf] ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
     break;
   }
   case "sync": {
@@ -111,16 +157,35 @@ switch (cmd) {
       | "claude"
       | "codex";
     let gitHookPath: string | null = null;
+    let hookBackupPath: string | null = null;
     if (fs.existsSync(path.join(root, ".git"))) {
       const hooksDir = path.join(root, ".git", "hooks");
       fs.mkdirSync(hooksDir, { recursive: true });
       gitHookPath = path.join(hooksDir, "pre-commit");
       const cliAbsPosix = path.resolve(installationRoot, "dist/cli/index.js").replace(/\\/g, "/");
       const hookScript = `#!/bin/sh\n# UCGF pre-commit verification gate\nUCGF_WORKSPACE="$(pwd)" node "${cliAbsPosix}" verify --profile STANDARD\n`;
+      // issue #7: never silently replace an existing hook; keep a timestamped backup.
+      if (fs.existsSync(gitHookPath)) {
+        const existingHook = fs.readFileSync(gitHookPath, "utf8");
+        if (existingHook !== hookScript) {
+          hookBackupPath = path.join(hooksDir, `pre-commit.ucgf-backup-${Date.now()}.bak`);
+          fs.copyFileSync(gitHookPath, hookBackupPath);
+        }
+      }
       fs.writeFileSync(gitHookPath, hookScript, { encoding: "utf8", mode: 0o755 });
     }
-    const native = installHostHooks(root, hostArg);
-    printJson({ status: "ok", git_hook_installed: gitHookPath, native_hooks: native });
+    try {
+      const native = installHostHooks(root, hostArg);
+      printJson({
+        status: "ok",
+        git_hook_installed: gitHookPath,
+        git_hook_backup: hookBackupPath,
+        native_hooks: native,
+      });
+    } catch (err) {
+      console.error(`[ucgf] ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
     break;
   }
   case "doctor": {
@@ -218,7 +283,18 @@ switch (cmd) {
     const policy = loadPolicy(root);
     const policySha = getPolicySha256(root);
     const profileIdx = args.indexOf("--profile");
-    const profile = profileIdx !== -1 ? (args[profileIdx + 1] as RiskProfile) : undefined;
+    let profile: RiskProfile | undefined;
+    if (profileIdx !== -1) {
+      const rawProfile = args[profileIdx + 1];
+      const parsed = RiskProfileSchema.safeParse(rawProfile);
+      if (!parsed.success) {
+        console.error(
+          `[ucgf] invalid --profile value: ${JSON.stringify(rawProfile)} (expected one of ${RiskProfileSchema.options.join(", ")})`,
+        );
+        process.exit(2);
+      }
+      profile = parsed.data;
+    }
     const res = runVerifyGate({
       workspaceRoot: root,
       policy,
@@ -293,14 +369,62 @@ switch (cmd) {
   }
   case "restore": {
     const src = args[1];
-    if (!src || !fs.existsSync(path.resolve(src))) {
+    if (!src) {
       console.error("[ucgf] backup file required");
       process.exit(1);
     }
+    const srcAbs = path.resolve(src);
     const dest = path.join(root, ".ucgf", "ucgf.db");
+    const force = args.includes("--force");
+    if (!fs.existsSync(srcAbs)) {
+      console.error("[ucgf] backup file not found");
+      process.exit(1);
+    }
+    // issue #12: validate the backup BEFORE touching the live database.
+    const srcCheck = MemoryStore.verifyDatabaseFile(srcAbs);
+    if (!srcCheck.ok) {
+      console.error(`[ucgf] refusing restore: backup failed integrity_check (${srcCheck.detail})`);
+      process.exit(1);
+    }
+    // A live server/CLI holding the DB leaves WAL/SHM files that would be
+    // replayed against the restored file. Refuse unless explicitly forced.
+    if (!force && (fs.existsSync(`${dest}-wal`) || fs.existsSync(`${dest}-shm`))) {
+      console.error(
+        "[ucgf] refusing restore: WAL/SHM files exist next to the target DB (stop the MCP server/CLI using this workspace, or pass --force after confirming no process is running)",
+      );
+      process.exit(1);
+    }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(path.resolve(src), dest);
-    printJson({ status: "ok", restored_to: dest });
+    // Preserve the current database before overwriting it.
+    let preRestoreBackup: string | null = null;
+    if (fs.existsSync(dest) && MemoryStore.verifyDatabaseFile(dest).ok) {
+      const backupDir = path.join(root, ".ucgf", "backups");
+      fs.mkdirSync(backupDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      preRestoreBackup = path.join(backupDir, `pre-restore-${stamp}.db`);
+      const current = new MemoryStore(dest);
+      try {
+        current.backupTo(preRestoreBackup);
+      } finally {
+        current.close();
+      }
+    }
+    for (const p of [`${dest}-wal`, `${dest}-shm`, dest]) {
+      fs.rmSync(p, { force: true });
+    }
+    fs.copyFileSync(srcAbs, dest);
+    const restoredCheck = MemoryStore.verifyDatabaseFile(dest);
+    if (!restoredCheck.ok) {
+      console.error(`[ucgf] restore produced an invalid database: ${restoredCheck.detail}`);
+      process.exit(1);
+    }
+    printJson({
+      status: "ok",
+      restored_to: dest,
+      backup_integrity_checked: true,
+      pre_restore_backup: preRestoreBackup,
+      stale_wal_shm_removed: true,
+    });
     break;
   }
   case "sbom": {
@@ -321,8 +445,13 @@ switch (cmd) {
   }
   case "bundle": {
     const outDir = args[1];
-    const res = buildWindowsOfflineBundle(root, outDir);
-    printJson({ status: "ok", ...res });
+    try {
+      const res = buildWindowsOfflineBundle(root, outDir);
+      printJson({ status: "ok", ...res });
+    } catch (err) {
+      console.error(`[ucgf] bundle refused: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
     break;
   }
   case "benchmark": {

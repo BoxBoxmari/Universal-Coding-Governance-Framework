@@ -1,6 +1,61 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+
+const BUNDLE_DIR_MARKER_NAME = "ucgf-windows-offline";
+
+function isSameOrInside(parent: string, child: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isUcgfBundleDir(dir: string): boolean {
+  const manifestPath = path.join(dir, "manifest.json");
+  if (!fs.existsSync(manifestPath)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { name?: unknown };
+    return parsed.name === BUNDLE_DIR_MARKER_NAME;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * issue #8: `ucgf bundle <dir>` recursively deletes `<dir>` before writing.
+ * Refuse anything that could wipe user data: the workspace root or any
+ * ancestor of it, the home directory or an ancestor, a filesystem root, or a
+ * non-empty directory that is not a previous UCGF bundle.
+ */
+export function assertSafeBundleTarget(workspaceRoot: string, bundleDirInput: string): string {
+  const bundleDir = path.resolve(bundleDirInput);
+  const ws = path.resolve(workspaceRoot);
+  const home = path.resolve(os.homedir());
+  if (isSameOrInside(bundleDir, ws)) {
+    throw new Error(
+      `Refusing bundle output ${bundleDir}: it is the workspace root or one of its ancestors`,
+    );
+  }
+  if (isSameOrInside(bundleDir, home)) {
+    throw new Error(
+      `Refusing bundle output ${bundleDir}: it is the home directory or one of its ancestors`,
+    );
+  }
+  if (path.dirname(bundleDir) === bundleDir) {
+    throw new Error(`Refusing bundle output ${bundleDir}: filesystem root`);
+  }
+  if (fs.existsSync(bundleDir)) {
+    if (!fs.statSync(bundleDir).isDirectory()) {
+      throw new Error(`Refusing bundle output ${bundleDir}: path exists and is not a directory`);
+    }
+    if (fs.readdirSync(bundleDir).length > 0 && !isUcgfBundleDir(bundleDir)) {
+      throw new Error(
+        `Refusing bundle output ${bundleDir}: non-empty directory is not a previous UCGF bundle (missing manifest.json name=${BUNDLE_DIR_MARKER_NAME})`,
+      );
+    }
+  }
+  return bundleDir;
+}
 
 export interface SbomComponent {
   type: "library";
@@ -188,7 +243,8 @@ export function buildWindowsOfflineBundle(
   launcher_path: string;
   file_count: number;
 } {
-  const bundleDir = path.resolve(
+  const bundleDir = assertSafeBundleTarget(
+    workspaceRoot,
     outDirInput ?? path.join(workspaceRoot, ".ucgf", "release", "ucgf-windows-offline"),
   );
   if (fs.existsSync(bundleDir)) {
@@ -272,7 +328,7 @@ node "$BundleRoot\\dist\\cli\\index.js" doctor
   walkBundle(bundleDir);
 
   const manifest = {
-    name: "ucgf-windows-offline",
+    name: BUNDLE_DIR_MARKER_NAME,
     version: "1.0.0",
     created_at: new Date().toISOString(),
     node_required: ">=24.0.0",

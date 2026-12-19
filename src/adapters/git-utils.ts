@@ -26,13 +26,32 @@ export function getGitSha(workspaceRoot: string): string | null {
   return out ? out.trim() || null : null;
 }
 
+/**
+ * Runtime artifacts UCGF writes under `.ucgf/`. They must never count as user
+ * changes: otherwise any memory write/audit/evidence invalidates the workspace
+ * snapshot, and an un-ignored `.ucgf/` turns every verify into HIGH_RISK.
+ */
+const UCGF_RUNTIME_EXCLUDE_PREFIXES = [
+  ".ucgf/ucgf.db",
+  ".ucgf/evidence/",
+  ".ucgf/audit/",
+  ".ucgf/backups/",
+  ".ucgf/release/",
+  ".ucgf/hooks/",
+];
+
+export function isUcgfRuntimeArtifact(relPath: string): boolean {
+  const p = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  return UCGF_RUNTIME_EXCLUDE_PREFIXES.some((prefix) => p === prefix || p.startsWith(prefix));
+}
+
 export function getUntrackedFiles(workspaceRoot: string): string[] {
   const out = runGit(workspaceRoot, ["ls-files", "--others", "--exclude-standard"]);
   if (!out) return [];
   return out
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((f) => f && !f.startsWith(".ucgf/evidence/") && !f.startsWith(".ucgf/audit/"))
+    .filter((f) => f && !isUcgfRuntimeArtifact(f))
     .sort();
 }
 
@@ -48,13 +67,14 @@ export function getPolicySha256(workspaceRoot: string): string {
 
 /**
  * Computes a complete workspace snapshot SHA-256 covering:
- * HEAD SHA, .ucgf/policy.json content hash, git status, unstaged diff, staged diff,
- * and the content hash of every untracked file (excluding evidence/audit logs).
+ * HEAD SHA, .ucgf/policy.json content hash, changed-file list (renames and
+ * untracked files expanded, UCGF runtime artifacts excluded), unstaged diff,
+ * staged diff, and the content hash of every untracked file.
  */
 export function getDiffSha256(workspaceRoot: string): string {
   const head = getGitSha(workspaceRoot) ?? "NO_HEAD";
   const policySha = getPolicySha256(workspaceRoot);
-  const status = runGit(workspaceRoot, ["status", "--porcelain"]) ?? "NO_GIT";
+  const status = getChangedFiles(workspaceRoot).join("\n");
   const unstaged = runGit(workspaceRoot, ["diff"]) ?? "";
   const staged = runGit(workspaceRoot, ["diff", "--cached"]) ?? "";
   const untracked = getUntrackedFiles(workspaceRoot);
@@ -80,14 +100,31 @@ export function getDiffSha256(workspaceRoot: string): string {
   return h.digest("hex");
 }
 
+/**
+ * Returns every changed path (tracked modifications, renames/copies with BOTH
+ * source and destination, and untracked files expanded from directories).
+ * Uses `git status --porcelain=v1 -z --untracked-files=all` so paths are never
+ * quoted/escaped and renames cannot hide the destination behind `old -> new`.
+ */
 export function getChangedFiles(workspaceRoot: string): string[] {
-  const status = runGit(workspaceRoot, ["status", "--porcelain"]);
+  const status = runGit(workspaceRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   if (!status) return [];
-  return status
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => line.slice(2).trim().replace(/^"(.*)"$/, "$1"));
+  const parts = status.split("\0");
+  const files = new Set<string>();
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (filePath && !isUcgfRuntimeArtifact(filePath)) files.add(filePath);
+    // In -z format a rename/copy entry (R/C) is followed by the original path.
+    if (code.includes("R") || code.includes("C")) {
+      i += 1;
+      const original = parts[i];
+      if (original && !isUcgfRuntimeArtifact(original)) files.add(original);
+    }
+  }
+  return [...files].sort();
 }
 
 const SECRET_PATTERNS: RegExp[] = [

@@ -103,9 +103,11 @@ export function createUcgfServer(workspaceRootInput?: string): {
       );
       const recentEvents = memory.listEvents(projectId, { task_id: args.task_id, limit: 5 });
       const symbolOverview: Record<string, unknown> = {};
-      for (const f of args.target_files ?? []) {
-        symbolOverview[f] = codeGraph.getSymbols(f, gitSha);
-      }
+      codeGraph.batch(gitSha, () => {
+        for (const f of args.target_files ?? []) {
+          symbolOverview[f] = codeGraph.getSymbols(f, gitSha);
+        }
+      });
       const tasks = knowns.isAvailable() ? knowns.listItems("task") : [];
       const activeTask = args.task_id
         ? tasks.find((t) => t.id === args.task_id) ?? null
@@ -182,10 +184,14 @@ export function createUcgfServer(workspaceRootInput?: string): {
           }),
         );
       }
-      const impact = codeGraph.analyzeImpact({
-        targets: args.targets,
-        depth: args.depth,
-        currentGitSha: gitSha,
+      const { impact, lspDiagnostics } = codeGraph.batch(gitSha, () => {
+        const impactRes = codeGraph.analyzeImpact({
+          targets: args.targets,
+          depth: args.depth,
+          currentGitSha: gitSha,
+        });
+        const diags = args.targets.flatMap((t) => codeGraph.getDiagnostics(t, gitSha));
+        return { impact: impactRes, lspDiagnostics: diags };
       });
       const allFiles = [...args.targets, ...impact.direct_dependents];
       const riskProfile = classifyFiles(allFiles, policy);
@@ -200,8 +206,6 @@ export function createUcgfServer(workspaceRootInput?: string): {
         outcome: "ok",
       });
 
-      const lspDiagnostics = args.targets.flatMap((t) => codeGraph.getDiagnostics(t, gitSha));
-
       return toTextResult(
         createEnvelope({
           project_id: projectId,
@@ -212,6 +216,9 @@ export function createUcgfServer(workspaceRootInput?: string): {
           data: {
             risk_profile: riskProfile,
             ast_engine: codeGraph.getAstEngine(),
+            // `parseDiagnostics` is a private TS API and only reports syntax
+            // diagnostics; label the payload honestly (issue #14).
+            diagnostics_kind: "syntax_only",
             direct_dependents: impact.direct_dependents,
             transitive_dependents: impact.transitive_dependents,
             affected_tests: impact.affected_tests,
@@ -237,13 +244,25 @@ export function createUcgfServer(workspaceRootInput?: string): {
         assertPolicyFresh(workspaceRoot, policyShaAtStartup);
         // Compute canonical path & risk profile BEFORE mutating the filesystem
         const { relPath } = scopeGuard.assertSafePath(args.path);
+        // The policy file defines the rules and the commands the verify gate runs.
+        // An MCP client must never be able to rewrite it, regardless of task state.
+        if (relPath.toLowerCase() === ".ucgf/policy.json") {
+          throw Object.assign(
+            new Error(`Writes to ${relPath} are forbidden through ucgf_safe_write; edit the policy out-of-band and restart the server.`),
+            { code: "POLICY_WRITE_FORBIDDEN" },
+          );
+        }
         const riskProfile = classifyFiles([relPath], policy);
 
-        // Governance precondition (POST-001): HIGH_RISK / CRITICAL writes require validated task approval
-        // and/or a revision-bound ucgf_impact_check event on the target file.
+        // Governance precondition (POST-001 + issue #1): HIGH_RISK / CRITICAL writes
+        // require BOTH a validated task approval AND a revision-bound impact_check
+        // whose recorded target list contains this exact path. An agent can call
+        // impact_check itself, so impact alone is analysis, not authorization.
         if (riskProfile === "HIGH_RISK" || riskProfile === "CRITICAL") {
           const currentSha = gitSha ?? "NO_GIT";
-          const allowedTaskStatuses = new Set(["in_progress", "approved", "active"]);
+          // issue #2: only an explicitly approved task unlocks the gate. A
+          // missing status defaults to `draft`; `active`/`in_progress` are not approvals.
+          const allowedTaskStatuses = new Set(["approved"]);
           const taskValid =
             Boolean(args.task_id) &&
             knowns.isAvailable() &&
@@ -251,28 +270,41 @@ export function createUcgfServer(workspaceRootInput?: string): {
               .listItems("task")
               .some((t) => t.id === args.task_id && allowedTaskStatuses.has(t.status ?? ""));
 
+          const normalizeTarget = (p: string) =>
+            p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
+          const impactCoversPath = (filesJson: string): boolean => {
+            try {
+              const parsed: unknown = JSON.parse(filesJson);
+              if (!Array.isArray(parsed)) return false;
+              return parsed.some(
+                (f) => typeof f === "string" && normalizeTarget(f) === normalizeTarget(relPath),
+              );
+            } catch {
+              return false;
+            }
+          };
           const priorImpactValid = memory
             .listEvents(projectId, { tool_name: "ucgf_impact_check", limit: 25 })
             .some(
               (e) =>
                 e.outcome === "ok" &&
                 e.git_sha === currentSha &&
-                e.files_json.toLowerCase().includes(relPath.toLowerCase()),
+                impactCoversPath(e.files_json),
             );
 
           if (riskProfile === "CRITICAL" && !(taskValid && priorImpactValid)) {
             throw Object.assign(
               new Error(
-                `Governance precondition failed for CRITICAL file ${relPath}: requires both a valid active/approved task_id in .knowns/tasks/ AND a revision-bound ucgf_impact_check for ${currentSha}.`,
+                `Governance precondition failed for CRITICAL file ${relPath}: requires both an explicitly approved task_id in .knowns/tasks/ AND a revision-bound ucgf_impact_check for ${currentSha}.`,
               ),
               { code: "GOVERNANCE_PRECONDITION_FAILED" },
             );
           }
 
-          if (riskProfile === "HIGH_RISK" && !(taskValid || priorImpactValid)) {
+          if (riskProfile === "HIGH_RISK" && !(taskValid && priorImpactValid)) {
             throw Object.assign(
               new Error(
-                `Governance precondition failed for HIGH_RISK file ${relPath}: requires a valid active/approved task_id in .knowns/tasks/ OR a revision-bound ucgf_impact_check for ${currentSha}.`,
+                `Governance precondition failed for HIGH_RISK file ${relPath}: requires both an explicitly approved task_id in .knowns/tasks/ AND a revision-bound ucgf_impact_check for ${currentSha}.`,
               ),
               { code: "GOVERNANCE_PRECONDITION_FAILED" },
             );

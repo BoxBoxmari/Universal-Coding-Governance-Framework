@@ -14,7 +14,7 @@ export interface UatCheck {
 
 export interface AbMetric {
   scenario: string;
-  variant_a_baseline: { passed: boolean; issue: string };
+  variant_a_baseline: { status: "NOT_MEASURED"; issue: string };
   variant_b_ucgf: { passed: boolean; evidence: string };
 }
 
@@ -23,7 +23,7 @@ export interface UatAbReport {
   comparator_status: "NO_EXTERNAL_AGENT_COMPARATOR";
   ab_testing: {
     scenarios: number;
-    baseline_pass: number;
+    baseline_measured: false;
     ucgf_pass: number;
     note: string;
     results: AbMetric[];
@@ -197,7 +197,7 @@ export async function runUatAndAb(outPathInput?: string): Promise<{
       const ab1Ok = activeItems.length === 1 && activeItems[0]!.content.includes("SQLite WAL");
       abResults.push({
         scenario: "Decision supersession (stale ADR exclusion)",
-        variant_a_baseline: { passed: false, issue: "flat markdown returns both old PostgreSQL and new SQLite decisions" },
+        variant_a_baseline: { status: "NOT_MEASURED", issue: "flat markdown is expected to return both old PostgreSQL and new SQLite decisions (not executed)" },
         variant_b_ucgf: { passed: ab1Ok, evidence: `active_count=${activeItems.length} latest=${activeItems[0]?.content}` },
       });
 
@@ -213,7 +213,7 @@ export async function runUatAndAb(outPathInput?: string): Promise<{
         (impact.data.affected_tests as string[]).includes("src/consumer.test.ts");
       abResults.push({
         scenario: "Transitive dependency & affected test discovery",
-        variant_a_baseline: { passed: false, issue: "naive filename search misses transitive test file" },
+        variant_a_baseline: { status: "NOT_MEASURED", issue: "naive filename search is expected to miss transitive test file (not executed)" },
         variant_b_ucgf: {
           passed: ab2Ok,
           evidence: `engine=${impact.data.ast_engine} tests=${(impact.data.affected_tests as string[]).join(",")}`,
@@ -244,7 +244,7 @@ export async function runUatAndAb(outPathInput?: string): Promise<{
       const ab3Ok = recSecret.status === "ok" && !secretText.includes("sk-123456789012345678901234");
       abResults.push({
         scenario: "Secret leak prevention on memory write",
-        variant_a_baseline: { passed: false, issue: "raw notes store plaintext API keys" },
+        variant_a_baseline: { status: "NOT_MEASURED", issue: "raw notes are expected to store plaintext API keys (not executed)" },
         variant_b_ucgf: { passed: ab3Ok, evidence: `stored="${secretText}"` },
       });
 
@@ -274,7 +274,7 @@ export async function runUatAndAb(outPathInput?: string): Promise<{
       const ab4Ok = (assoc.data.items as unknown[]).length === 1;
       abResults.push({
         scenario: "Cross-topic associative recall without LLM",
-        variant_a_baseline: { passed: false, issue: "keyword grep finds 0 unrelated-keyword memories" },
+        variant_a_baseline: { status: "NOT_MEASURED", issue: "keyword grep is expected to find 0 unrelated-keyword memories (not executed)" },
         variant_b_ucgf: { passed: ab4Ok, evidence: `spreading_activation_hits=${(assoc.data.items as unknown[]).length}` },
       });
 
@@ -350,9 +350,9 @@ export async function runUatAndAb(outPathInput?: string): Promise<{
     comparator_status: "NO_EXTERNAL_AGENT_COMPARATOR",
     ab_testing: {
       scenarios: abResults.length,
-      baseline_pass: abResults.filter((r) => r.variant_a_baseline.passed).length,
+      baseline_measured: false,
       ucgf_pass: abResults.filter((r) => r.variant_b_ucgf.passed).length,
-      note: "Baseline values reflect expected limitations of flat files/grep without UCGF; no external Coding Agent comparator was run.",
+      note: "Issue #15: variants A were NOT executed; entries only describe expected limitations of flat files/grep without UCGF. No baseline pass count is reported.",
       results: abResults,
     },
     uat: {
