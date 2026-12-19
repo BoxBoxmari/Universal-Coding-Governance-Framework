@@ -2,7 +2,8 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getGitSha, getProjectId } from "../adapters/git-utils.js";
+import { fileURLToPath } from "node:url";
+import { getDiffSha256, getGitSha, getProjectId } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { probeExternalEngines } from "../adapters/ts-ast-engine.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
@@ -18,6 +19,7 @@ import { runVerifyGate } from "../verifier/verify-gate.js";
 import type { RiskProfile } from "../contracts/types.js";
 
 const root = path.resolve(process.env.UCGF_WORKSPACE ?? process.cwd());
+const installationRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const args = process.argv.slice(2);
 const cmd = args[0] ?? "doctor";
 
@@ -113,7 +115,8 @@ switch (cmd) {
       const hooksDir = path.join(root, ".git", "hooks");
       fs.mkdirSync(hooksDir, { recursive: true });
       gitHookPath = path.join(hooksDir, "pre-commit");
-      const hookScript = `#!/bin/sh\n# UCGF pre-commit verification gate\nnode dist/cli/index.js verify --profile STANDARD\n`;
+      const cliAbsPosix = path.resolve(installationRoot, "dist/cli/index.js").replace(/\\/g, "/");
+      const hookScript = `#!/bin/sh\n# UCGF pre-commit verification gate\nUCGF_WORKSPACE="$(pwd)" node "${cliAbsPosix}" verify --profile STANDARD\n`;
       fs.writeFileSync(gitHookPath, hookScript, { encoding: "utf8", mode: 0o755 });
     }
     const native = installHostHooks(root, hostArg);
@@ -170,6 +173,8 @@ switch (cmd) {
     const projectId = getProjectId(root);
     const dbPath = path.join(root, ".ucgf", "ucgf.db");
     const knowns = new KnownsAdapter(root);
+    const currentGitSha = getGitSha(root);
+    const currentDiffSha = getDiffSha256(root);
     const stats = fs.existsSync(dbPath)
       ? (() => {
           const db = new MemoryStore(dbPath);
@@ -177,9 +182,25 @@ switch (cmd) {
           const last = db.recallLastVerifiedState(projectId);
           const lastAttempt = db.recallLastGateAttempt(projectId);
           db.close();
-          return { stats: s, last_verified: last, last_gate_attempt: lastAttempt };
+          const lastValid = Boolean(
+            last &&
+              last.outcome === "ok" &&
+              last.git_sha === (currentGitSha ?? "NO_GIT") &&
+              last.diff_sha256 === currentDiffSha,
+          );
+          return {
+            stats: s,
+            last_verified: last,
+            last_verified_currently_valid: lastValid,
+            last_gate_attempt: lastAttempt,
+          };
         })()
-      : { stats: null, last_verified: null, last_gate_attempt: null };
+      : {
+          stats: null,
+          last_verified: null,
+          last_verified_currently_valid: false,
+          last_gate_attempt: null,
+        };
     printJson({
       project_id: projectId,
       git_sha: getGitSha(root),

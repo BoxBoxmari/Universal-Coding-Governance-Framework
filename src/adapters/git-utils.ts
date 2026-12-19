@@ -36,12 +36,24 @@ export function getUntrackedFiles(workspaceRoot: string): string[] {
     .sort();
 }
 
+export function getPolicySha256(workspaceRoot: string): string {
+  const policyPath = path.join(workspaceRoot, ".ucgf", "policy.json");
+  if (!fs.existsSync(policyPath)) return "MISSING";
+  try {
+    return createHash("sha256").update(fs.readFileSync(policyPath)).digest("hex");
+  } catch {
+    return "UNREADABLE";
+  }
+}
+
 /**
  * Computes a complete workspace snapshot SHA-256 covering:
- * HEAD SHA, git status, unstaged diff, staged diff, and the content hash of every untracked file.
+ * HEAD SHA, .ucgf/policy.json content hash, git status, unstaged diff, staged diff,
+ * and the content hash of every untracked file (excluding evidence/audit logs).
  */
 export function getDiffSha256(workspaceRoot: string): string {
   const head = getGitSha(workspaceRoot) ?? "NO_HEAD";
+  const policySha = getPolicySha256(workspaceRoot);
   const status = runGit(workspaceRoot, ["status", "--porcelain"]) ?? "NO_GIT";
   const unstaged = runGit(workspaceRoot, ["diff"]) ?? "";
   const staged = runGit(workspaceRoot, ["diff", "--cached"]) ?? "";
@@ -49,6 +61,7 @@ export function getDiffSha256(workspaceRoot: string): string {
 
   const h = createHash("sha256");
   h.update(`HEAD:${head}\n---\n`);
+  h.update(`POLICY:${policySha}\n---\n`);
   h.update(`STATUS:\n${status}\n---\n`);
   h.update(`UNSTAGED:\n${unstaged}\n---\n`);
   h.update(`STAGED:\n${staged}\n---\n`);

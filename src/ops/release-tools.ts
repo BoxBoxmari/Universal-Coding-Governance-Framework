@@ -227,6 +227,24 @@ if ($Major -lt 24) {
   throw "UCGF requires Node.js >= 24.0.0 (found $NodeVersion)"
 }
 $env:UCGF_WORKSPACE = $TargetWorkspace
+$ManifestPath = Join-Path $BundleRoot "manifest.json"
+if (-not (Test-Path $ManifestPath)) {
+  throw "Missing bundle manifest.json"
+}
+$Manifest = Get-Content $ManifestPath -Raw | ConvertFrom-Json
+foreach ($Prop in $Manifest.sha256.PSObject.Properties) {
+  $Rel = $Prop.Name
+  $Expected = $Prop.Value.ToLower()
+  $Full = Join-Path $BundleRoot ($Rel -replace "/", "\\")
+  if (-not (Test-Path $Full)) {
+    throw "Bundle integrity check failed: missing file $Rel"
+  }
+  $Actual = (Get-FileHash -Path $Full -Algorithm SHA256).Hash.ToLower()
+  if ($Actual -ne $Expected) {
+    throw "Bundle integrity check failed: SHA-256 mismatch for $Rel"
+  }
+}
+Write-Host "[ucgf-install] Verified SHA-256 integrity of $($Manifest.total_files) bundle files."
 node "$BundleRoot\\dist\\cli\\index.js" init
 node "$BundleRoot\\dist\\cli\\index.js" sync
 node "$BundleRoot\\dist\\cli\\index.js" compile-rules

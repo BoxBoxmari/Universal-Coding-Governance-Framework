@@ -167,8 +167,8 @@ export class CodeGraphAdapter {
     for (const rel of [...files].sort()) {
       const abs = path.join(this.workspaceRoot, rel);
       try {
-        const st = fs.statSync(abs);
-        h.update(`${rel}:${st.size}:${Math.floor(st.mtimeMs)}\n`);
+        const contentHash = createHash("sha256").update(fs.readFileSync(abs)).digest("hex");
+        h.update(`${rel}:${contentHash}\n`);
       } catch {
         h.update(`${rel}:MISSING\n`);
       }

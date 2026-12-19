@@ -8,12 +8,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 const SENSITIVE_RE = [
-  /(^|[\\\\/])\\.env(\\.|$)/i,
-  /\\.pem$/i,
-  /\\.key$/i,
-  /\\.p12$/i,
-  /(^|[\\\\/])\\.ssh([\\\\/]|$)/i,
-  /(^|[\\\\/])\\.git[\\\\/](config|hooks|HEAD)/i,
+  /(^|[\\\\/\\s"'=])\\.env(\\.|\\s|"|'|$)/i,
+  /\\.pem(\\s|"|'|$)/i,
+  /\\.key(\\s|"|'|$)/i,
+  /\\.p12(\\s|"|'|$)/i,
+  /(^|[\\\\/\\s"'=])\\.ssh([\\\\/\\s"']|$)/i,
+  /(^|[\\\\/\\s"'=])\\.git[\\\\/](config|hooks|HEAD)(\\s|"|'|$)/i,
 ];
 
 function collectPaths(obj, acc = []) {
@@ -42,6 +42,27 @@ try {
 const root = fs.realpathSync(path.resolve(process.env.UCGF_WORKSPACE || process.cwd()));
 const toolInput = payload.tool_input ?? payload.input ?? payload;
 const candidates = collectPaths(toolInput);
+
+// POST-004: Also inspect shell command strings (Bash / PowerShell / shell tools)
+const commandStr =
+  typeof toolInput?.command === "string"
+    ? toolInput.command
+    : typeof payload?.command === "string"
+      ? payload.command
+      : null;
+
+if (commandStr) {
+  if (/--no-verify\\b/i.test(commandStr)) {
+    console.error("[ucgf-guard] BLOCKED --no-verify bypass attempt in shell command");
+    process.exit(2);
+  }
+  for (const re of SENSITIVE_RE) {
+    if (re.test(commandStr)) {
+      console.error(\`[ucgf-guard] BLOCKED sensitive path reference in shell command: \${commandStr.slice(0, 120)}\`);
+      process.exit(2);
+    }
+  }
+}
 
 for (const candidate of candidates) {
   const normalized = String(candidate);
@@ -101,7 +122,7 @@ export function installHostHooks(
     const hooks = (existing.hooks as Record<string, unknown> | undefined) ?? {};
     hooks["PreToolUse"] = [
       {
-        matcher: "Write|Edit|MultiEdit",
+        matcher: "Write|Edit|MultiEdit|Bash|PowerShell",
         hooks: [{ type: "command", command }],
       },
     ];
@@ -124,7 +145,7 @@ export function installHostHooks(
     const hooks = (existing.hooks as Record<string, unknown> | undefined) ?? {};
     hooks["PreToolUse"] = [
       {
-        matcher: "Write|Edit|MultiEdit|apply_patch|write_file|edit_file",
+        matcher: "Write|Edit|MultiEdit|apply_patch|write_file|edit_file|Bash|PowerShell|shell",
         hooks: [{ type: "command", command }],
       },
     ];

@@ -193,3 +193,183 @@ test("UCGF-009 & UCGF-010: WAL-safe backupTo and recallLastVerifiedState outcome
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("POST-001: fake task_id cannot bypass HIGH_RISK/CRITICAL write gate", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-post001-"));
+  const cliEntry = path.resolve("dist/cli/index.js");
+  fs.mkdirSync(path.join(tmp, ".ucgf"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, ".knowns", "tasks"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, ".ucgf", "policy.json"),
+    JSON.stringify({
+      version: "1.0",
+      workspace_root: ".",
+      offline_only: true,
+      token_budget_default: 2000,
+      sensitive_paths: [".env"],
+      risk_rules: [
+        { profile: "CRITICAL", patterns: ["**/*.sql"] },
+        { profile: "HIGH_RISK", patterns: ["**/auth/**"] },
+        { profile: "STANDARD", patterns: ["**/*"] },
+      ],
+      allowed_verify_commands: {},
+      required_checks_by_profile: {
+        READ_ONLY: [],
+        LOW_RISK: [],
+        STANDARD: [],
+        HIGH_RISK: [],
+        CRITICAL: [],
+      },
+    }),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(tmp, ".knowns", "tasks", "approved_task.md"),
+    "---\nid: approved_task\ntitle: Approved schema task\nstatus: approved\n---\n\nApproved.\n",
+    "utf8",
+  );
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliEntry, "serve"],
+    env: { ...process.env, UCGF_WORKSPACE: tmp },
+  });
+  const client = new Client({ name: "ucgf-post001", version: "1.0.0" });
+  const parse = (res: Awaited<ReturnType<typeof client.callTool>>) =>
+    JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as {
+      status: string;
+      error_code: string | null;
+    };
+
+  try {
+    await client.connect(transport);
+    // Fake task_id on HIGH_RISK -> BLOCKED
+    const fakeRes = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: {
+          path: "src/auth/guard.ts",
+          content: "export const g = 1;\n",
+          create_only: true,
+          task_id: "nonexistent_fake_task",
+        },
+      }),
+    );
+    assert.equal(fakeRes.status, "blocked");
+    assert.equal(fakeRes.error_code, "GOVERNANCE_PRECONDITION_FAILED");
+
+    // Real approved task on CRITICAL WITHOUT impact_check -> BLOCKED
+    const critNoImpact = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: {
+          path: "db/init.sql",
+          content: "SELECT 1;\n",
+          create_only: true,
+          task_id: "approved_task",
+        },
+      }),
+    );
+    assert.equal(critNoImpact.status, "blocked");
+    assert.equal(critNoImpact.error_code, "GOVERNANCE_PRECONDITION_FAILED");
+
+    // Real approved task + revision-bound impact_check on CRITICAL -> ALLOWED
+    await client.callTool({
+      name: "ucgf_impact_check",
+      arguments: { targets: ["db/init.sql"] },
+    });
+    const critOk = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: {
+          path: "db/init.sql",
+          content: "SELECT 1;\n",
+          create_only: true,
+          task_id: "approved_task",
+        },
+      }),
+    );
+    assert.equal(critOk.status, "ok");
+  } finally {
+    await client.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POST-002 & POST-003: pre-commit hook uses install root and policy change invalidates snapshot digest", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-post002-"));
+  const cliEntry = path.resolve("dist/cli/index.js");
+  try {
+    execFileSync("git", ["init"], { cwd: tmp, stdio: "ignore" });
+    execFileSync(process.execPath, [cliEntry, "init"], {
+      cwd: tmp,
+      env: { ...process.env, UCGF_WORKSPACE: tmp },
+      stdio: "ignore",
+    });
+    execFileSync(process.execPath, [cliEntry, "install-hooks", "--host", "all"], {
+      cwd: tmp,
+      env: { ...process.env, UCGF_WORKSPACE: tmp },
+      stdio: "ignore",
+    });
+
+    const hookText = fs.readFileSync(path.join(tmp, ".git", "hooks", "pre-commit"), "utf8");
+    assert.ok(hookText.includes("UCGF_WORKSPACE="));
+    assert.ok(hookText.includes(path.resolve("dist/cli/index.js").replace(/\\/g, "/")));
+
+    const policyPath = path.join(tmp, ".ucgf", "policy.json");
+    const d1 = getDiffSha256(tmp);
+    const policy = JSON.parse(fs.readFileSync(policyPath, "utf8")) as Record<string, unknown>;
+    policy.token_budget_default = 3000;
+    fs.writeFileSync(policyPath, JSON.stringify(policy, null, 2) + "\n", "utf8");
+    const d2 = getDiffSha256(tmp);
+    assert.notEqual(d1, d2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POST-004: host hook blocks shell --no-verify and sensitive path commands", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-post004-"));
+  try {
+    const installed = installHostHooks(tmp, "claude");
+    const script = path.join(tmp, installed.script_path);
+    const run = (payload: unknown): number => {
+      try {
+        execFileSync(process.execPath, [script], {
+          input: JSON.stringify(payload),
+          env: { ...process.env, UCGF_WORKSPACE: tmp },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        return 0;
+      } catch (err: unknown) {
+        return (err as { status?: number }).status ?? 1;
+      }
+    };
+    assert.equal(run({ tool_input: { command: "git commit --no-verify -m x" } }), 2);
+    assert.equal(run({ tool_input: { command: "cat .env" } }), 2);
+    assert.equal(run({ tool_input: { command: "npm test" } }), 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P1-A: CodeGraphAdapter invalidates on same-size, same-mtime content change", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-p1a-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    const file = path.join(tmp, "src/s.ts");
+    const fixedTime = new Date("2026-01-01T00:00:00.000Z");
+    fs.writeFileSync(file, "export const aaa = 1;\n", "utf8");
+    fs.utimesSync(file, fixedTime, fixedTime);
+
+    const cg = new CodeGraphAdapter(tmp);
+    assert.deepEqual(cg.getSymbols("src/s.ts", "s1").map((s) => s.name), ["aaa"]);
+
+    // Same byte length, exact same mtime -> content hash still catches the change
+    fs.writeFileSync(file, "export const bbb = 1;\n", "utf8");
+    fs.utimesSync(file, fixedTime, fixedTime);
+    assert.deepEqual(cg.getSymbols("src/s.ts", "s1").map((s) => s.name), ["bbb"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

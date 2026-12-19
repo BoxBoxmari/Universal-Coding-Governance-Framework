@@ -169,15 +169,40 @@ export function createUcgfServer(workspaceRootInput?: string): {
         const { relPath } = scopeGuard.assertSafePath(args.path);
         const riskProfile = classifyFiles([relPath], policy);
 
-        // Governance precondition: HIGH_RISK / CRITICAL writes require task_id or prior impact_check
+        // Governance precondition (POST-001): HIGH_RISK / CRITICAL writes require validated task approval
+        // and/or a revision-bound ucgf_impact_check event on the target file.
         if (riskProfile === "HIGH_RISK" || riskProfile === "CRITICAL") {
-          const priorImpact = memory
+          const currentSha = gitSha ?? "NO_GIT";
+          const allowedTaskStatuses = new Set(["in_progress", "approved", "active"]);
+          const taskValid =
+            Boolean(args.task_id) &&
+            knowns.isAvailable() &&
+            knowns
+              .listItems("task")
+              .some((t) => t.id === args.task_id && allowedTaskStatuses.has(t.status ?? ""));
+
+          const priorImpactValid = memory
             .listEvents(projectId, { tool_name: "ucgf_impact_check", limit: 25 })
-            .some((e) => e.files_json.toLowerCase().includes(relPath.toLowerCase()));
-          if (!args.task_id && !priorImpact) {
+            .some(
+              (e) =>
+                e.outcome === "ok" &&
+                e.git_sha === currentSha &&
+                e.files_json.toLowerCase().includes(relPath.toLowerCase()),
+            );
+
+          if (riskProfile === "CRITICAL" && !(taskValid && priorImpactValid)) {
             throw Object.assign(
               new Error(
-                `Governance precondition failed for ${riskProfile} file ${relPath}: provide task_id or run ucgf_impact_check first.`,
+                `Governance precondition failed for CRITICAL file ${relPath}: requires both a valid active/approved task_id in .knowns/tasks/ AND a revision-bound ucgf_impact_check for ${currentSha}.`,
+              ),
+              { code: "GOVERNANCE_PRECONDITION_FAILED" },
+            );
+          }
+
+          if (riskProfile === "HIGH_RISK" && !(taskValid || priorImpactValid)) {
+            throw Object.assign(
+              new Error(
+                `Governance precondition failed for HIGH_RISK file ${relPath}: requires a valid active/approved task_id in .knowns/tasks/ OR a revision-bound ucgf_impact_check for ${currentSha}.`,
               ),
               { code: "GOVERNANCE_PRECONDITION_FAILED" },
             );

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { PolicyConfig, RiskProfile, Verdict } from "../contracts/types.js";
-import { getChangedFiles, getDiffSha256, getGitSha } from "../adapters/git-utils.js";
+import { getChangedFiles, getDiffSha256, getGitSha, getPolicySha256 } from "../adapters/git-utils.js";
 import { classifyFiles, resolveRiskProfile } from "../kernel/risk-classifier.js";
 
 export interface CheckExecutionResult {
@@ -117,6 +117,7 @@ export function runVerifyGate(params: {
         ...payload,
         git_sha: getGitSha(params.workspaceRoot),
         policy_version: params.policy.version,
+        policy_sha256: getPolicySha256(params.workspaceRoot),
         checks_config: checksToRun.map((name) => ({
           name,
           command: params.policy.allowed_verify_commands[name] ?? null,
