@@ -9,7 +9,7 @@
 [![MCP Surface](https://img.shields.io/badge/MCP_Tools-6_Facade-6E56CF)](https://modelcontextprotocol.io/)
 [![SQLite](https://img.shields.io/badge/SQLite-node%3Asqlite_%2B_FTS5-003B57?logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
 [![Offline First](https://img.shields.io/badge/Egress-0_Outbound_Offline-16A34A)](#privacy--enforcement-boundaries)
-[![Tests](https://img.shields.io/badge/tests-28%2F28_passing-16A34A)](#verification-metrics)
+[![Tests](https://img.shields.io/badge/tests-30%2F30_passing-16A34A)](#verification-metrics)
 [![Red Team](https://img.shields.io/badge/Red_Team-25%2F25_blocked-DC2626)](#security--red-team-verification)
 [![SBOM](https://img.shields.io/badge/SBOM-CycloneDX_1.5_%7C_0_copyleft-0EA5E9)](#sbom--offline-windows-bundle)
 
@@ -131,7 +131,7 @@ Measured locally on Node.js `v26.15.1` (Windows):
 
 | Suite | Result | Key Metrics |
 |---|---|---|
-| Unit / Contract / E2E (`npm test`) | **28/28 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark, and POST-001..004 audit regression scenarios |
+| Unit / Contract / E2E (`npm test`) | **30/30 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark, and POST-001..004 audit regression scenarios |
 | Offline Zero-Egress (`npm run test:offline`) | **PASS** | `0` outbound attempts across `fetch`, `http`, `https`, `net`, `dns` |
 | Stress Test (`npm run stress`) | **6/6 PASS** | `7.84s` total, `93.16 MB` peak RSS, `27.13 MB` heap used |
 | ↳ `sqlite_memory_write_fts` | 400 ops | `122.6 ops/s`, p50 `7.75ms`, p95 `12.44ms`, `integrity=ok` |
@@ -176,7 +176,7 @@ npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.p
   - `ENFORCEMENT_PARTIAL` — Git `pre-commit` hook or local host hook configs are installed (`host_enforcement_verified: false`). Host hooks still depend on host cooperation, and `git commit --no-verify` bypasses local Git hooks.
   - `HOST_ENFORCED` — reserved for dynamically verified host enforcement (not claimed from static file presence alone).
 - **Task-attestation boundary:** a HIGH_RISK/CRITICAL write gate accepts a task whose existence and `status` are declared in a `.knowns/tasks/*.md` file. This is friction plus an audit trail, not a cryptographic approval: an actor who can write into `.knowns/` (or run raw shell) can self-attest a task. Treat the gate as advisory governance against accidental unsafe writes, not as a security boundary against a malicious agent with workspace write access.
-- **Policy lifecycle:** `.ucgf/policy.json` is loaded once when the MCP server starts. Editing the policy while a server is running is fail-closed: authorization/verification/impact tools return `POLICY_CHANGED_REQUIRES_RESTART` until the MCP server is restarted, so a `READY` verdict can never be produced from a stale in-memory policy while binding evidence to a fresh policy hash.
+- **Policy lifecycle:** `.ucgf/policy.json` is loaded once when the MCP server starts. Editing the policy while a server is running is fail-closed: authorization/verification/impact tools return `POLICY_CHANGED_REQUIRES_RESTART` until the MCP server is restarted, and the verify gate re-checks the policy hash both before running checks and after computing the evidence fingerprint — so a `READY` verdict can never be produced from a stale in-memory policy while binding evidence to a fresh policy hash.
 - **Snapshot digest scope:** untracked-file coverage in the diff-bound digest requires a Git repository (only `HEAD`, policy hash, status and diffs are bound otherwise). Whole-workspace binding outside a Git repo is not claimed.
 - **Concurrency note:** SQLite runs in `WAL` mode. Multi-process stress testing with 10–20 concurrent MCP stdio writers sharing a single `ucgf.db` has not yet been benchmarked.
 

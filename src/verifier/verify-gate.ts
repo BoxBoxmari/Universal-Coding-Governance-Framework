@@ -31,16 +31,33 @@ export function runVerifyGate(params: {
   requestedProfile?: RiskProfile;
   requestedChecks?: string[];
   timeoutMs?: number;
+  /**
+   * POST-003-C: the policy content hash the in-memory `policy` object was loaded
+   * from. When provided, the gate fails closed if the policy file on disk no
+   * longer matches — both before running checks (checks are skipped entirely)
+   * and after computing the evidence fingerprint — so a READY verdict can never
+   * be produced under a stale rule set while binding evidence to a fresh hash.
+   */
+  expectedPolicySha?: string;
 }): VerifyGateResult {
+  const policyDrifted = (): boolean =>
+    params.expectedPolicySha !== undefined &&
+    getPolicySha256(params.workspaceRoot) !== params.expectedPolicySha;
+
   const changed = getChangedFiles(params.workspaceRoot);
   const computedProfile = classifyFiles(changed, params.policy);
   const effectiveProfile = resolveRiskProfile(computedProfile, params.requestedProfile);
 
   const requiredChecks = params.policy.required_checks_by_profile[effectiveProfile] ?? [];
-  const checksToRun =
+  const requestedChecks =
     params.requestedChecks && params.requestedChecks.length > 0
       ? [...new Set([...requiredChecks, ...params.requestedChecks])]
       : requiredChecks;
+
+  // If the policy drifted before the gate ran, do not execute any checks under a
+  // stale rule set (commands are trusted policy content); emit INCOMPLETE instead.
+  const driftAtStart = policyDrifted();
+  const checksToRun = driftAtStart ? [] : requestedChecks;
 
   const diffBefore = getDiffSha256(params.workspaceRoot);
   const results: CheckExecutionResult[] = [];
@@ -84,7 +101,12 @@ export function runVerifyGate(params: {
   const diffAfter = getDiffSha256(params.workspaceRoot);
   let verdict: Verdict = "READY";
 
-  if (diffBefore !== diffAfter) {
+  // Re-check after the run: drift can occur between the pre-check and the
+  // fingerprints (both would then embed the new policy hash), or mid-run.
+  if (policyDrifted()) {
+    missing.push("policy_changed_requires_restart");
+    verdict = "INCOMPLETE";
+  } else if (diffBefore !== diffAfter) {
     missing.push("workspace_modified_during_verification");
     verdict = "INCOMPLETE";
   } else if (results.some((r) => r.exit_code !== 0)) {

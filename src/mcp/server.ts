@@ -377,6 +377,7 @@ export function createUcgfServer(workspaceRootInput?: string): {
         policy,
         requestedProfile: args.risk_profile,
         requestedChecks: args.checks,
+        expectedPolicySha: policyShaAtStartup,
       });
 
       const outcome =

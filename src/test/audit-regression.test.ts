@@ -7,10 +7,12 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CodeGraphAdapter } from "../adapters/codegraph-adapter.js";
-import { getDiffSha256, getProjectId } from "../adapters/git-utils.js";
+import { getDiffSha256, getPolicySha256, getProjectId } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { installHostHooks } from "../kernel/host-hooks.js";
 import { MemoryStore } from "../memory/memory-store.js";
+import { loadPolicy } from "../kernel/policy-loader.js";
+import { runVerifyGate } from "../verifier/verify-gate.js";
 
 test("UCGF-001: getDiffSha256 changes when an untracked file content changes", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-rt001-"));
@@ -463,6 +465,66 @@ test("POST-001-b: a stale (different-revision) impact_check does not authorize a
     assert.equal(allowed.status, "ok");
   } finally {
     await client.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POST-003-d: runVerifyGate fails closed when the policy revision it loaded under has changed", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-post003d-"));
+  try {
+    fs.mkdirSync(path.join(tmp, ".ucgf"), { recursive: true });
+    const policyJson = {
+      version: "1.0",
+      workspace_root: ".",
+      offline_only: true,
+      token_budget_default: 2000,
+      sensitive_paths: [".env"],
+      risk_rules: [{ profile: "STANDARD", patterns: ["**/*"] }],
+      allowed_verify_commands: {},
+      required_checks_by_profile: {
+        READ_ONLY: [],
+        LOW_RISK: [],
+        STANDARD: [],
+        HIGH_RISK: [],
+        CRITICAL: [],
+      },
+    };
+    fs.writeFileSync(
+      path.join(tmp, ".ucgf", "policy.json"),
+      JSON.stringify(policyJson, null, 2) + "\n",
+      "utf8",
+    );
+    const loaded = loadPolicy(tmp);
+
+    // Legacy call without expectedPolicySha keeps previous behavior: READY.
+    const legacy = runVerifyGate({
+      workspaceRoot: tmp,
+      policy: loaded,
+      requestedProfile: "READ_ONLY",
+    });
+    assert.equal(legacy.verdict, "READY");
+
+    // expectedPolicySha no longer matches the file on disk -> INCOMPLETE and
+    // checks are skipped entirely (never executed under a stale rule set).
+    const drifted = runVerifyGate({
+      workspaceRoot: tmp,
+      policy: loaded,
+      requestedProfile: "READ_ONLY",
+      expectedPolicySha: "STALE_LOADED_HASH",
+    });
+    assert.equal(drifted.verdict, "INCOMPLETE");
+    assert.ok(drifted.missing_requirements.includes("policy_changed_requires_restart"));
+    assert.deepEqual(drifted.results, []);
+
+    // Control: matching hash produces the normal READY verdict.
+    const fresh = runVerifyGate({
+      workspaceRoot: tmp,
+      policy: loaded,
+      requestedProfile: "READ_ONLY",
+      expectedPolicySha: getPolicySha256(tmp),
+    });
+    assert.equal(fresh.verdict, "READY");
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
