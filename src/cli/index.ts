@@ -80,6 +80,28 @@ switch (cmd) {
     printJson({ status: "ok", host: hostArg, configs_written: written });
     break;
   }
+  case "sync": {
+    ensureInit();
+    const knowns = new KnownsAdapter(root);
+    const db = new MemoryStore(path.join(root, ".ucgf", "ucgf.db"));
+    const res = knowns.syncDecisionsToMemory(db, getProjectId(root), getGitSha(root) ?? "NO_GIT");
+    db.close();
+    printJson({ status: "ok", ...res });
+    break;
+  }
+  case "install-hooks": {
+    const hooksDir = path.join(root, ".git", "hooks");
+    if (!fs.existsSync(path.join(root, ".git"))) {
+      console.error("[ucgf] not a git repository; run git init first");
+      process.exit(1);
+    }
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const hookPath = path.join(hooksDir, "pre-commit");
+    const hookScript = `#!/bin/sh\n# UCGF pre-commit verification gate\nnode dist/cli/index.js verify --profile STANDARD\n`;
+    fs.writeFileSync(hookPath, hookScript, { encoding: "utf8", mode: 0o755 });
+    printJson({ status: "ok", hook_installed: hookPath });
+    break;
+  }
   case "doctor": {
     const nodeMajor = Number(process.versions.node.split(".")[0]);
     let policyOk = false;
@@ -99,6 +121,10 @@ switch (cmd) {
     }
     const audit = new AuditLogger(root);
     const knowns = new KnownsAdapter(root);
+    const preCommitHook = path.join(root, ".git", "hooks", "pre-commit");
+    const hookInstalled =
+      fs.existsSync(preCommitHook) &&
+      fs.readFileSync(preCommitHook, "utf8").includes("UCGF pre-commit");
     printJson({
       node_version: process.version,
       node_gte_24: nodeMajor >= 24,
@@ -108,15 +134,17 @@ switch (cmd) {
       policy_error: policyErr,
       sqlite_ok: dbOk,
       knowns_available: knowns.isAvailable(),
+      git_hook_installed: hookInstalled,
       audit_chain: audit.verifyChain(),
       offline_mode: true,
-      enforcement_level: "ADVISORY_ONLY",
+      enforcement_level: hookInstalled ? "ENFORCEMENT_PARTIAL" : "ADVISORY_ONLY",
     });
     break;
   }
   case "status": {
     const projectId = getProjectId(root);
     const dbPath = path.join(root, ".ucgf", "ucgf.db");
+    const knowns = new KnownsAdapter(root);
     const stats = fs.existsSync(dbPath)
       ? (() => {
           const db = new MemoryStore(dbPath);
@@ -126,7 +154,17 @@ switch (cmd) {
           return { stats: s, last_verified: last };
         })()
       : { stats: null, last_verified: null };
-    printJson({ project_id: projectId, git_sha: getGitSha(root), ...stats });
+    printJson({
+      project_id: projectId,
+      git_sha: getGitSha(root),
+      knowns: {
+        available: knowns.isAvailable(),
+        decisions: knowns.listItems("decision").length,
+        tasks: knowns.listItems("task").length,
+        specs: knowns.listItems("spec").length,
+      },
+      ...stats,
+    });
     break;
   }
   case "verify": {
@@ -189,7 +227,7 @@ switch (cmd) {
   }
   default: {
     console.log(
-      "Usage: ucgf <init|connect|doctor|status|verify|policy check|memory health|backup|restore|serve>",
+      "Usage: ucgf <init|connect|sync|install-hooks|doctor|status|verify|policy check|memory health|backup|restore|serve>",
     );
   }
 }
