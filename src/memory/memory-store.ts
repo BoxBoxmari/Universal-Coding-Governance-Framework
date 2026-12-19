@@ -181,6 +181,19 @@ export class MemoryStore {
     return row?.integrity_check === "ok";
   }
 
+  /**
+   * Produces a WAL-consistent SQLite snapshot backup via VACUUM INTO.
+   */
+  public backupTo(destPath: string): void {
+    const absDest = path.resolve(destPath);
+    fs.mkdirSync(path.dirname(absDest), { recursive: true });
+    if (fs.existsSync(absDest)) {
+      fs.unlinkSync(absDest);
+    }
+    const escaped = absDest.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}'`);
+  }
+
   // --- Graphiti-inherited: Episodes & Bi-Temporal Edges ---
 
   public addEpisode(params: {
@@ -852,6 +865,25 @@ export class MemoryStore {
   }
 
   public recallLastVerifiedState(projectId: string, taskId?: string): ExecutionEventRecord | null {
+    const row = taskId
+      ? this.db
+          .prepare(
+            `SELECT * FROM execution_events
+             WHERE project_id = ? AND task_id = ? AND tool_name = 'ucgf_verify_gate' AND outcome = 'ok'
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(projectId, taskId)
+      : this.db
+          .prepare(
+            `SELECT * FROM execution_events
+             WHERE project_id = ? AND tool_name = 'ucgf_verify_gate' AND outcome = 'ok'
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(projectId);
+    return (row as unknown as ExecutionEventRecord) ?? null;
+  }
+
+  public recallLastGateAttempt(projectId: string, taskId?: string): ExecutionEventRecord | null {
     const row = taskId
       ? this.db
           .prepare(

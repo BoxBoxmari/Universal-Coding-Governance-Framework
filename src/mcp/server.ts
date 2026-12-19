@@ -160,18 +160,36 @@ export function createUcgfServer(workspaceRootInput?: string): {
   // Tool 3: ucgf_safe_write
   server.tool(
     "ucgf_safe_write",
-    "Perform an atomic, SHA-256 guarded file write inside the authorized workspace root.",
+    "Perform an atomic, SHA-256 guarded file write inside the authorized workspace root with pre-write risk & governance checks.",
     SafeWriteInputSchema.shape,
     async (args) => {
       const gitSha = getGitSha(workspaceRoot);
       try {
+        // Compute canonical path & risk profile BEFORE mutating the filesystem
+        const { relPath } = scopeGuard.assertSafePath(args.path);
+        const riskProfile = classifyFiles([relPath], policy);
+
+        // Governance precondition: HIGH_RISK / CRITICAL writes require task_id or prior impact_check
+        if (riskProfile === "HIGH_RISK" || riskProfile === "CRITICAL") {
+          const priorImpact = memory
+            .listEvents(projectId, { tool_name: "ucgf_impact_check", limit: 25 })
+            .some((e) => e.files_json.toLowerCase().includes(relPath.toLowerCase()));
+          if (!args.task_id && !priorImpact) {
+            throw Object.assign(
+              new Error(
+                `Governance precondition failed for ${riskProfile} file ${relPath}: provide task_id or run ucgf_impact_check first.`,
+              ),
+              { code: "GOVERNANCE_PRECONDITION_FAILED" },
+            );
+          }
+        }
+
         const res = myPi.safeWrite({
           path: args.path,
           content: args.content,
           expected_sha256: args.expected_sha256,
           create_only: args.create_only,
         });
-        const riskProfile = classifyFiles([res.written_path], policy);
         audit.log({
           action: "ucgf_safe_write",
           project_id: projectId,
@@ -501,8 +519,8 @@ export function createUcgfServer(workspaceRootInput?: string): {
   return { server, memory };
 }
 
-async function main() {
-  const { server } = createUcgfServer();
+export async function startMcpServer(workspaceRootInput?: string): Promise<void> {
+  const { server } = createUcgfServer(workspaceRootInput);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
@@ -510,7 +528,7 @@ async function main() {
 const isEntrypoint =
   process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join("mcp", "server.js"));
 if (isEntrypoint) {
-  main().catch((err) => {
+  startMcpServer().catch((err) => {
     console.error("[ucgf-mcp] fatal:", err);
     process.exit(1);
   });

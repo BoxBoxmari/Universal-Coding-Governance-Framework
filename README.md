@@ -20,10 +20,10 @@ UCGF gives AI Coding Agents (Claude Code, Codex, Cursor, OpenCode, or any MCP-co
 ## Why UCGF
 
 - **One compact MCP surface (6 tools):** Keeps agent context lean instead of exposing 40–60 fragmented tools.
-- **Git as Single Source of Truth:** Architecture decisions, specs, and tasks stay readable in `.knowns/` Markdown under Git review; SQLite (`.ucgf/ucgf.db`) stores derived indexes, history, temporal edges, synapses, and execution traces.
+- **Git as Single Source of Truth (optional for `.knowns/`):** Architecture decisions, specs, and tasks stay readable in `.knowns/` Markdown (ignored by default in this repo's `.gitignore` — remove `.knowns/` from `.gitignore` if you want PR-reviewed decisions); SQLite (`.ucgf/ucgf.db`) stores derived indexes, history, temporal edges, synapses, and execution traces.
 - **Zero-LLM Deterministic Engine:** Runs entirely on Node.js `>=24.0.0` built-in `node:sqlite` (WAL + FTS5), TypeScript Compiler API AST parsing, SHA-256 preconditions, and Reciprocal Rank Fusion (RRF).
 - **Evidence-Gated Decisions:** `ucgf_verify_gate` binds every `READY` / `BLOCKED` / `INCOMPLETE` / `ESCALATE` verdict to the exact SHA-256 hash of the workspace Git diff.
-- **Honest Enforcement Boundaries:** Explicitly reports `ADVISORY_ONLY`, `ENFORCEMENT_PARTIAL`, or `HOST_ENFORCED` based on the hooks actually installed.
+- **Honest Enforcement Boundaries:** Static config files never prove enforcement. `ucgf doctor` reports `ADVISORY_ONLY` with no hooks and `ENFORCEMENT_PARTIAL` when local Git or host hooks are configured (`host_enforcement_verified: false` until dynamically verified by the host).
 
 ---
 
@@ -132,7 +132,7 @@ Measured locally on Node.js `v26.15.1` (Windows):
 | Suite | Result | Key Metrics |
 |---|---|---|
 | Unit / Contract / E2E (`npm test`) | **16/16 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark |
-| Offline Zero-Egress (`npm run test:offline`) | **PASS** | `0` outbound network attempts |
+| Offline Zero-Egress (`npm run test:offline`) | **PASS** | `0` outbound attempts across `fetch`, `http`, `https`, `net`, `dns` |
 | Stress Test (`npm run stress`) | **6/6 PASS** | `7.84s` total, `93.16 MB` peak RSS, `27.13 MB` heap used |
 | ↳ `sqlite_memory_write_fts` | 400 ops | `122.6 ops/s`, p50 `7.75ms`, p95 `12.44ms`, `integrity=ok` |
 | ↳ `sqlite_rrf_recall` | 200 ops | `373.1 ops/s`, p50 `2.28ms`, p95 `4.90ms` |
@@ -170,11 +170,11 @@ npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.p
 
 ## Privacy & Enforcement Boundaries
 
-- **Zero outbound egress:** UCGF never calls external LLM APIs, cloud storage, or telemetry endpoints. However, any context returned to a cloud-hosted Coding Agent is governed by that host platform's own privacy boundary.
+- **Zero outbound egress (unit-verified):** UCGF's core modules never call external LLM APIs, cloud storage, or telemetry endpoints, and `npm run test:offline` blocks `fetch`/`http`/`https`/`net`/`dns`. OS-level egress blocking for arbitrary project verification commands is not yet sandboxed.
 - **Enforcement honesty:**
   - `ADVISORY_ONLY` — no Git hook or host hook installed.
-  - `ENFORCEMENT_PARTIAL` — Git `pre-commit` hook or partial host hook installed.
-  - `HOST_ENFORCED` — Git `pre-commit`, Claude Code `PreToolUse`, and Codex `pre_tool_use` hooks are all installed. Host hooks still depend on host cooperation and do not replace OS sandboxing or CI branch protection (`git commit --no-verify` bypasses local Git hooks).
+  - `ENFORCEMENT_PARTIAL` — Git `pre-commit` hook or local host hook configs are installed (`host_enforcement_verified: false`). Host hooks still depend on host cooperation, and `git commit --no-verify` bypasses local Git hooks.
+  - `HOST_ENFORCED` — reserved for dynamically verified host enforcement (not claimed from static file presence alone).
 - **Concurrency note:** SQLite runs in `WAL` mode. Multi-process stress testing with 10–20 concurrent MCP stdio writers sharing a single `ucgf.db` has not yet been benchmarked.
 
 ---

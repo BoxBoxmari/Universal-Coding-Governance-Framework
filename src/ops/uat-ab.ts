@@ -20,10 +20,12 @@ export interface AbMetric {
 
 export interface UatAbReport {
   generated_at: string;
+  comparator_status: "NO_EXTERNAL_AGENT_COMPARATOR";
   ab_testing: {
     scenarios: number;
     baseline_pass: number;
     ucgf_pass: number;
+    note: string;
     results: AbMetric[];
   };
   uat: {
@@ -345,10 +347,12 @@ export async function runUatAndAb(outPathInput?: string): Promise<{
 
   const report: UatAbReport = {
     generated_at: new Date().toISOString(),
+    comparator_status: "NO_EXTERNAL_AGENT_COMPARATOR",
     ab_testing: {
       scenarios: abResults.length,
       baseline_pass: abResults.filter((r) => r.variant_a_baseline.passed).length,
       ucgf_pass: abResults.filter((r) => r.variant_b_ucgf.passed).length,
+      note: "Baseline values reflect expected limitations of flat files/grep without UCGF; no external Coding Agent comparator was run.",
       results: abResults,
     },
     uat: {

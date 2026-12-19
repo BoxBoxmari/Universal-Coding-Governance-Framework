@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { MemoryStore } from "../memory/memory-store.js";
+
+const INSTALLATION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const MARKER_START = "<!-- UCGF:START -->";
+const MARKER_END = "<!-- UCGF:END -->";
 
 export interface KnownsItem {
   id: string;
@@ -159,6 +164,7 @@ export class KnownsAdapter {
       "",
     ].join("\n");
 
+    const managedBlock = `${MARKER_START}\n${body}\n${MARKER_END}`;
     const targets = [
       "AGENTS.md",
       "CLAUDE.md",
@@ -169,11 +175,26 @@ export class KnownsAdapter {
     for (const rel of targets) {
       const abs = path.join(this.workspaceRoot, rel);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
-      const content =
-        rel.endsWith(".mdc")
-          ? `---\ndescription: UCGF Auto-Compiled Governance Rules\nalwaysApply: true\n---\n\n${body}`
-          : body;
-      fs.writeFileSync(abs, content, "utf8");
+      if (fs.existsSync(abs) && (rel === "AGENTS.md" || rel === "CLAUDE.md")) {
+        const existing = fs.readFileSync(abs, "utf8");
+        const startIdx = existing.indexOf(MARKER_START);
+        const endIdx = existing.indexOf(MARKER_END);
+        let nextContent: string;
+        if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+          nextContent =
+            existing.slice(0, startIdx) +
+            managedBlock +
+            existing.slice(endIdx + MARKER_END.length);
+        } else {
+          nextContent = `${existing.trimEnd()}\n\n${managedBlock}\n`;
+        }
+        fs.writeFileSync(abs, nextContent, "utf8");
+      } else {
+        const content = rel.endsWith(".mdc")
+          ? `---\ndescription: UCGF Auto-Compiled Governance Rules\nalwaysApply: true\n---\n\n${managedBlock}\n`
+          : `${managedBlock}\n`;
+        fs.writeFileSync(abs, content, "utf8");
+      }
       written.push(rel);
     }
     return written;
@@ -181,11 +202,13 @@ export class KnownsAdapter {
 
   /**
    * Generates standard stdio MCP config files for supported hosts.
+   * Resolves the MCP server executable from the UCGF installation root (not workspaceRoot).
    */
   public writeHostConfigs(host: "all" | "claude" | "cursor" | "codex" | "opencode"): string[] {
+    const serverScript = path.resolve(INSTALLATION_ROOT, "dist/mcp/server.js");
     const serverEntry = {
       command: "node",
-      args: [path.resolve(this.workspaceRoot, "dist/mcp/server.js")],
+      args: [serverScript],
       env: { UCGF_WORKSPACE: path.resolve(this.workspaceRoot) },
     };
 

@@ -116,6 +116,11 @@ export function runVerifyGate(params: {
       {
         ...payload,
         git_sha: getGitSha(params.workspaceRoot),
+        policy_version: params.policy.version,
+        checks_config: checksToRun.map((name) => ({
+          name,
+          command: params.policy.allowed_verify_commands[name] ?? null,
+        })),
         created_at: new Date().toISOString(),
       },
       null,

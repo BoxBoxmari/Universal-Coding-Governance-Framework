@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 
 export function getProjectId(workspaceRoot: string): string {
@@ -25,17 +26,45 @@ export function getGitSha(workspaceRoot: string): string | null {
   return out ? out.trim() || null : null;
 }
 
+export function getUntrackedFiles(workspaceRoot: string): string[] {
+  const out = runGit(workspaceRoot, ["ls-files", "--others", "--exclude-standard"]);
+  if (!out) return [];
+  return out
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((f) => f && !f.startsWith(".ucgf/evidence/") && !f.startsWith(".ucgf/audit/"))
+    .sort();
+}
+
+/**
+ * Computes a complete workspace snapshot SHA-256 covering:
+ * HEAD SHA, git status, unstaged diff, staged diff, and the content hash of every untracked file.
+ */
 export function getDiffSha256(workspaceRoot: string): string {
+  const head = getGitSha(workspaceRoot) ?? "NO_HEAD";
   const status = runGit(workspaceRoot, ["status", "--porcelain"]) ?? "NO_GIT";
   const unstaged = runGit(workspaceRoot, ["diff"]) ?? "";
   const staged = runGit(workspaceRoot, ["diff", "--cached"]) ?? "";
-  return createHash("sha256")
-    .update(status)
-    .update("\n---\n")
-    .update(unstaged)
-    .update("\n---\n")
-    .update(staged)
-    .digest("hex");
+  const untracked = getUntrackedFiles(workspaceRoot);
+
+  const h = createHash("sha256");
+  h.update(`HEAD:${head}\n---\n`);
+  h.update(`STATUS:\n${status}\n---\n`);
+  h.update(`UNSTAGED:\n${unstaged}\n---\n`);
+  h.update(`STAGED:\n${staged}\n---\n`);
+  h.update("UNTRACKED:\n");
+  for (const rel of untracked) {
+    const abs = path.join(workspaceRoot, rel);
+    try {
+      const stat = fs.statSync(abs);
+      if (!stat.isFile()) continue;
+      const contentHash = createHash("sha256").update(fs.readFileSync(abs)).digest("hex");
+      h.update(`${rel}:${contentHash}\n`);
+    } catch {
+      h.update(`${rel}:UNREADABLE\n`);
+    }
+  }
+  return h.digest("hex");
 }
 
 export function getChangedFiles(workspaceRoot: string): string[] {

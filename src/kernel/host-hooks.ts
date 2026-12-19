@@ -113,18 +113,23 @@ export function installHostHooks(
   if (host === "all" || host === "codex") {
     const codexHooksPath = path.join(workspaceRoot, ".codex", "hooks.json");
     fs.mkdirSync(path.dirname(codexHooksPath), { recursive: true });
-    const payload = {
-      version: 1,
-      hooks: {
-        pre_tool_use: [
-          {
-            matcher: "write_file|edit_file|apply_patch",
-            command,
-          },
-        ],
+    let existing: Record<string, unknown> = {};
+    if (fs.existsSync(codexHooksPath)) {
+      try {
+        existing = JSON.parse(fs.readFileSync(codexHooksPath, "utf8")) as Record<string, unknown>;
+      } catch {
+        existing = {};
+      }
+    }
+    const hooks = (existing.hooks as Record<string, unknown> | undefined) ?? {};
+    hooks["PreToolUse"] = [
+      {
+        matcher: "Write|Edit|MultiEdit|apply_patch|write_file|edit_file",
+        hooks: [{ type: "command", command }],
       },
-    };
-    fs.writeFileSync(codexHooksPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    ];
+    existing.hooks = hooks;
+    fs.writeFileSync(codexHooksPath, JSON.stringify(existing, null, 2) + "\n", "utf8");
     configsWritten.push(".codex/hooks.json");
   }
 

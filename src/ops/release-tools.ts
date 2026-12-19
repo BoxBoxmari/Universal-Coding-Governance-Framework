@@ -238,21 +238,20 @@ node "$BundleRoot\\dist\\cli\\index.js" doctor
   fs.writeFileSync(launcherPath, installPs1, "utf8");
   fileCount += 1;
 
-  // Build SHA-256 manifest of top-level bundle files + dist entrypoints
-  const checksumTargets = [
-    "package.json",
-    "package-lock.json",
-    "install-ucgf.ps1",
-    "sbom.cdx.json",
-    "license-audit.json",
-    "dist/cli/index.js",
-    "dist/mcp/server.js",
-  ];
+  // Build SHA-256 manifest covering EVERY file inside the bundle directory
   const checksums: Record<string, string> = {};
-  for (const rel of checksumTargets) {
-    const abs = path.join(bundleDir, rel);
-    if (fs.existsSync(abs)) checksums[rel] = sha256File(abs);
-  }
+  const walkBundle = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkBundle(abs);
+      } else if (entry.isFile() && abs !== path.join(bundleDir, "manifest.json")) {
+        const rel = path.relative(bundleDir, abs).replace(/\\/g, "/");
+        checksums[rel] = sha256File(abs);
+      }
+    }
+  };
+  walkBundle(bundleDir);
 
   const manifest = {
     name: "ucgf-windows-offline",
@@ -262,7 +261,8 @@ node "$BundleRoot\\dist\\cli\\index.js" doctor
     offline_only: true,
     sbom_file: path.basename(sbom_path),
     license_audit_file: path.basename(audit_path),
-    total_files: fileCount,
+    total_files: Object.keys(checksums).length,
+    checksum_coverage: "all_files",
     sha256: checksums,
   };
   const manifestPath = path.join(bundleDir, "manifest.json");

@@ -144,12 +144,9 @@ switch (cmd) {
       fs.existsSync(preCommitHook) &&
       fs.readFileSync(preCommitHook, "utf8").includes("UCGF pre-commit");
     const hostHooks = detectHostHooks(root);
-    const enforcement =
-      hostHooks.claude_hook && hostHooks.codex_hook && hookInstalled
-        ? "HOST_ENFORCED"
-        : hookInstalled || hostHooks.claude_hook || hostHooks.codex_hook
-          ? "ENFORCEMENT_PARTIAL"
-          : "ADVISORY_ONLY";
+    const anyHookConfigured = hookInstalled || hostHooks.claude_hook || hostHooks.codex_hook;
+    // Honest enforcement reporting (UCGF-011): static file presence never proves HOST_ENFORCED
+    const enforcement = anyHookConfigured ? "ENFORCEMENT_PARTIAL" : "ADVISORY_ONLY";
     printJson({
       node_version: process.version,
       node_gte_24: nodeMajor >= 24,
@@ -161,6 +158,7 @@ switch (cmd) {
       knowns_available: knowns.isAvailable(),
       git_hook_installed: hookInstalled,
       host_hooks: hostHooks,
+      host_enforcement_verified: false,
       audit_chain: audit.verifyChain(),
       engines: probeExternalEngines(),
       offline_mode: true,
@@ -177,10 +175,11 @@ switch (cmd) {
           const db = new MemoryStore(dbPath);
           const s = db.getStats(projectId);
           const last = db.recallLastVerifiedState(projectId);
+          const lastAttempt = db.recallLastGateAttempt(projectId);
           db.close();
-          return { stats: s, last_verified: last };
+          return { stats: s, last_verified: last, last_gate_attempt: lastAttempt };
         })()
-      : { stats: null, last_verified: null };
+      : { stats: null, last_verified: null, last_gate_attempt: null };
     printJson({
       project_id: projectId,
       git_sha: getGitSha(root),
@@ -259,8 +258,10 @@ switch (cmd) {
       process.exit(1);
     }
     const target = path.join(destDir, `ucgf_${stamp}.db`);
-    fs.copyFileSync(srcDb, target);
-    printJson({ status: "ok", backup_path: target });
+    const db = new MemoryStore(srcDb);
+    db.backupTo(target);
+    db.close();
+    printJson({ status: "ok", backup_path: target, method: "sqlite_vacuum_into" });
     break;
   }
   case "restore": {
@@ -322,7 +323,8 @@ switch (cmd) {
     process.exit(res.report.bypassed_count === 0 ? 0 : 1);
   }
   case "serve": {
-    await import("../mcp/server.js");
+    const { startMcpServer } = await import("../mcp/server.js");
+    await startMcpServer(root);
     break;
   }
   default: {

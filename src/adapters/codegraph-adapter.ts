@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseTsWithAst, type AstDiagnostic } from "./ts-ast-engine.js";
@@ -150,6 +151,7 @@ function extractSymbols(content: string, ext: string): CodeSymbol[] {
  */
 export class CodeGraphAdapter {
   private indexedSha: string | null = null;
+  private indexedFingerprint: string | null = null;
   private reverseDeps = new Map<string, Set<string>>();
   private forwardDeps = new Map<string, Set<string>>();
   private symbolsByFile = new Map<string, CodeSymbol[]>();
@@ -159,6 +161,33 @@ export class CodeGraphAdapter {
   private files: string[] = [];
 
   constructor(private readonly workspaceRoot: string) {}
+
+  private computeWorkingTreeFingerprint(files: string[]): string {
+    const h = createHash("sha256");
+    for (const rel of [...files].sort()) {
+      const abs = path.join(this.workspaceRoot, rel);
+      try {
+        const st = fs.statSync(abs);
+        h.update(`${rel}:${st.size}:${Math.floor(st.mtimeMs)}\n`);
+      } catch {
+        h.update(`${rel}:MISSING\n`);
+      }
+    }
+    return h.digest("hex");
+  }
+
+  private ensureFreshIndex(currentGitSha: string | null): void {
+    const currentFiles: string[] = [];
+    walkSourceFiles(this.workspaceRoot, this.workspaceRoot, currentFiles);
+    const currentFp = this.computeWorkingTreeFingerprint(currentFiles);
+    if (
+      this.files.length === 0 ||
+      this.indexedSha !== currentGitSha ||
+      this.indexedFingerprint !== currentFp
+    ) {
+      this.buildIndex(currentGitSha);
+    }
+  }
 
   public buildIndex(currentGitSha: string | null): void {
     this.files = [];
@@ -235,6 +264,7 @@ export class CodeGraphAdapter {
       }
     }
     this.indexedSha = currentGitSha;
+    this.indexedFingerprint = this.computeWorkingTreeFingerprint(this.files);
   }
 
   public getAstEngine(): "typescript-compiler-api" | "regex-fallback" {
@@ -242,16 +272,12 @@ export class CodeGraphAdapter {
   }
 
   public getDiagnostics(relPath: string, currentGitSha: string | null): AstDiagnostic[] {
-    if (this.files.length === 0 || this.indexedSha !== currentGitSha) {
-      this.buildIndex(currentGitSha);
-    }
+    this.ensureFreshIndex(currentGitSha);
     return this.diagnosticsByFile.get(normalizePosix(relPath).replace(/^\.\//, "")) ?? [];
   }
 
   public getSymbols(relPath: string, currentGitSha: string | null): CodeSymbol[] {
-    if (this.files.length === 0 || this.indexedSha !== currentGitSha) {
-      this.buildIndex(currentGitSha);
-    }
+    this.ensureFreshIndex(currentGitSha);
     return this.symbolsByFile.get(normalizePosix(relPath).replace(/^\.\//, "")) ?? [];
   }
 
@@ -259,9 +285,7 @@ export class CodeGraphAdapter {
     symbolName: string,
     currentGitSha: string | null,
   ): Array<{ file: string; line: number }> {
-    if (this.files.length === 0 || this.indexedSha !== currentGitSha) {
-      this.buildIndex(currentGitSha);
-    }
+    this.ensureFreshIndex(currentGitSha);
     const escaped = symbolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const re = new RegExp(`\\b${escaped}\\b`);
     const hits: Array<{ file: string; line: number }> = [];
@@ -285,9 +309,7 @@ export class CodeGraphAdapter {
     depth: number = 1,
     currentGitSha: string | null = null,
   ): string[] {
-    if (this.files.length === 0 || this.indexedSha !== currentGitSha) {
-      this.buildIndex(currentGitSha);
-    }
+    this.ensureFreshIndex(currentGitSha);
     const visited = new Set<string>(targets.map((t) => normalizePosix(t).replace(/^\.\//, "")));
     let frontier = [...visited];
     for (let d = 0; d < depth; d++) {
@@ -323,9 +345,7 @@ export class CodeGraphAdapter {
     stale: boolean;
     index_sha: string | null;
   } {
-    if (this.files.length === 0 || this.indexedSha !== params.currentGitSha) {
-      this.buildIndex(params.currentGitSha);
-    }
+    this.ensureFreshIndex(params.currentGitSha);
 
     const maxDepth = params.depth ?? 2;
     const normalizedTargets = params.targets.map((t) => normalizePosix(t).replace(/^\.\//, ""));

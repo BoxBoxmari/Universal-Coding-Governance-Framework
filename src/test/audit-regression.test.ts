@@ -1,0 +1,195 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { CodeGraphAdapter } from "../adapters/codegraph-adapter.js";
+import { getDiffSha256 } from "../adapters/git-utils.js";
+import { KnownsAdapter } from "../adapters/knowns-adapter.js";
+import { installHostHooks } from "../kernel/host-hooks.js";
+import { MemoryStore } from "../memory/memory-store.js";
+
+test("UCGF-001: getDiffSha256 changes when an untracked file content changes", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-rt001-"));
+  try {
+    execFileSync("git", ["init"], { cwd: tmp, stdio: "ignore" });
+    const f = path.join(tmp, "untracked.ts");
+    fs.writeFileSync(f, "export const v = 1;\n", "utf8");
+    const h1 = getDiffSha256(tmp);
+    fs.writeFileSync(f, "export const v = 2;\n", "utf8");
+    const h2 = getDiffSha256(tmp);
+    assert.notEqual(h1, h2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("UCGF-002 & UCGF-004: `ucgf serve` starts MCP server and enforces HIGH_RISK governance precondition", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-rt002-"));
+  const cliEntry = path.resolve("dist/cli/index.js");
+  fs.mkdirSync(path.join(tmp, ".ucgf"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, ".ucgf", "policy.json"),
+    JSON.stringify({
+      version: "1.0",
+      workspace_root: ".",
+      offline_only: true,
+      token_budget_default: 2000,
+      sensitive_paths: [".env"],
+      risk_rules: [
+        { profile: "HIGH_RISK", patterns: ["**/auth/**"] },
+        { profile: "STANDARD", patterns: ["**/*"] },
+      ],
+      allowed_verify_commands: {},
+      required_checks_by_profile: {
+        READ_ONLY: [],
+        LOW_RISK: [],
+        STANDARD: [],
+        HIGH_RISK: [],
+        CRITICAL: [],
+      },
+    }),
+    "utf8",
+  );
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliEntry, "serve"],
+    env: { ...process.env, UCGF_WORKSPACE: tmp },
+  });
+  const client = new Client({ name: "ucgf-serve-test", version: "1.0.0" });
+  const parse = (res: Awaited<ReturnType<typeof client.callTool>>) =>
+    JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as {
+      status: string;
+      error_code: string | null;
+    };
+
+  try {
+    await client.connect(transport);
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 6);
+
+    // HIGH_RISK without task_id or prior impact_check -> BLOCKED
+    const blocked = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: { path: "src/auth/login.ts", content: "export const a = 1;\n", create_only: true },
+      }),
+    );
+    assert.equal(blocked.status, "blocked");
+    assert.equal(blocked.error_code, "GOVERNANCE_PRECONDITION_FAILED");
+    assert.equal(fs.existsSync(path.join(tmp, "src/auth/login.ts")), false);
+
+    // After impact_check -> ALLOWED
+    await client.callTool({
+      name: "ucgf_impact_check",
+      arguments: { targets: ["src/auth/login.ts"] },
+    });
+    const allowed = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: { path: "src/auth/login.ts", content: "export const a = 1;\n", create_only: true },
+      }),
+    );
+    assert.equal(allowed.status, "ok");
+  } finally {
+    await client.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("UCGF-003 & UCGF-007: writeHostConfigs points to installationRoot and compileRules preserves user content", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-rt003-"));
+  try {
+    fs.writeFileSync(path.join(tmp, "AGENTS.md"), "# User Custom Rules\n\nKeep me.\n", "utf8");
+    const knowns = new KnownsAdapter(tmp);
+    knowns.writeHostConfigs("claude");
+    const mcpCfg = JSON.parse(fs.readFileSync(path.join(tmp, ".mcp.json"), "utf8")) as {
+      mcpServers: { ucgf: { args: string[]; env: { UCGF_WORKSPACE: string } } };
+    };
+    const serverPath = mcpCfg.mcpServers.ucgf.args[0]!;
+    assert.ok(fs.existsSync(serverPath));
+    assert.ok(!serverPath.startsWith(tmp));
+    assert.equal(mcpCfg.mcpServers.ucgf.env.UCGF_WORKSPACE, path.resolve(tmp));
+
+    knowns.compileRules();
+    const agents = fs.readFileSync(path.join(tmp, "AGENTS.md"), "utf8");
+    assert.match(agents, /User Custom Rules/);
+    assert.match(agents, /Keep me\./);
+    assert.match(agents, /<!-- UCGF:START -->/);
+    assert.match(agents, /<!-- UCGF:END -->/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("UCGF-005: Codex hooks.json uses hooks.PreToolUse nested handler schema", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-rt005-"));
+  try {
+    installHostHooks(tmp, "codex");
+    const parsed = JSON.parse(fs.readFileSync(path.join(tmp, ".codex", "hooks.json"), "utf8")) as {
+      hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string }> }> };
+    };
+    assert.ok(Array.isArray(parsed.hooks.PreToolUse));
+    assert.equal(parsed.hooks.PreToolUse[0]!.hooks[0]!.type, "command");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("UCGF-006: CodeGraphAdapter re-indexes when working-tree file changes without HEAD change", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-rt006-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src/a.ts"), "export const a = 1;\n", "utf8");
+    const cg = new CodeGraphAdapter(tmp);
+    assert.deepEqual(cg.getSymbols("src/a.ts", "same-sha").map((s) => s.name), ["a"]);
+
+    fs.writeFileSync(path.join(tmp, "src/a.ts"), "export const a = 1;\nexport const b = 2;\n", "utf8");
+    assert.deepEqual(cg.getSymbols("src/a.ts", "same-sha").map((s) => s.name), ["a", "b"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("UCGF-009 & UCGF-010: WAL-safe backupTo and recallLastVerifiedState outcome filtering", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-rt009-"));
+  try {
+    const dbPath = path.join(tmp, "ucgf.db");
+    const backupPath = path.join(tmp, "backup.db");
+    const store = new MemoryStore(dbPath);
+    store.recordEvent({
+      run_id: "r1",
+      agent_id: "a1",
+      project_id: "p1",
+      git_sha: "s1",
+      tool_name: "ucgf_verify_gate",
+      outcome: "ok",
+      diff_sha256: "good_hash",
+    });
+    store.recordEvent({
+      run_id: "r2",
+      agent_id: "a1",
+      project_id: "p1",
+      git_sha: "s2",
+      tool_name: "ucgf_verify_gate",
+      outcome: "blocked",
+      diff_sha256: "bad_hash",
+    });
+    assert.equal(store.recallLastVerifiedState("p1")?.diff_sha256, "good_hash");
+    assert.equal(store.recallLastGateAttempt("p1")?.diff_sha256, "bad_hash");
+
+    store.backupTo(backupPath);
+    store.close();
+
+    const restored = new MemoryStore(backupPath);
+    assert.equal(restored.integrityCheck(), true);
+    assert.equal(restored.recallLastVerifiedState("p1")?.diff_sha256, "good_hash");
+    restored.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
