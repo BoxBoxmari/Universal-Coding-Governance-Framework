@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getDiffSha256, getGitSha, getProjectId } from "../adapters/git-utils.js";
+import { getDiffSha256, getGitSha, getPolicySha256, getProjectId } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { probeExternalEngines } from "../adapters/ts-ast-engine.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
@@ -216,9 +216,15 @@ switch (cmd) {
   }
   case "verify": {
     const policy = loadPolicy(root);
+    const policySha = getPolicySha256(root);
     const profileIdx = args.indexOf("--profile");
     const profile = profileIdx !== -1 ? (args[profileIdx + 1] as RiskProfile) : undefined;
-    const res = runVerifyGate({ workspaceRoot: root, policy, requestedProfile: profile });
+    const res = runVerifyGate({
+      workspaceRoot: root,
+      policy,
+      requestedProfile: profile,
+      expectedPolicySha: policySha,
+    });
     const projectId = getProjectId(root);
     const gitSha = getGitSha(root);
     const dbPath = path.join(root, ".ucgf", "ucgf.db");
