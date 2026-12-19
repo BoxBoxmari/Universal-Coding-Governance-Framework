@@ -12,7 +12,6 @@ import type { PolicyConfig } from "../contracts/types.js";
 export interface BenchmarkTaskResult {
   id: string;
   category: string;
-  baseline_passed: boolean;
   treatment_passed: boolean;
   treatment_latency_ms: number;
   note: string;
@@ -22,8 +21,8 @@ export interface BenchmarkReport {
   generated_at: string;
   scope: "deterministic_local_harness";
   external_host_runs: "NOT_EXECUTED_REQUIRES_HOST_ACCOUNT";
+  baseline_status: "NOT_MEASURED";
   task_count: number;
-  baseline_pass_rate: number;
   treatment_pass_rate: number;
   p50_latency_ms: number;
   p95_latency_ms: number;
@@ -95,13 +94,14 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     const guard = new ScopeGuard(tmp, policy.sensitive_paths);
     const myPi = new MyPiAdapter(guard);
 
-    const timeTask = (id: string, category: string, baselinePassed: boolean, fn: () => { ok: boolean; note: string }) => {
+    // issue #15: no fabricated baseline. Only the UCGF treatment arm is
+    // measured by this local harness; the baseline is explicitly NOT_MEASURED.
+    const timeTask = (id: string, category: string, fn: () => { ok: boolean; note: string }) => {
       const s = performance.now();
       const { ok, note } = fn();
       tasks.push({
         id,
         category,
-        baseline_passed: baselinePassed,
         treatment_passed: ok,
         treatment_latency_ms: Number((performance.now() - s).toFixed(3)),
         note,
@@ -142,7 +142,7 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T01: Bug fixing (failure signature lookup)
-    timeTask("T01", "bug_fixing", false, () => {
+    timeTask("T01", "bug_fixing", () => {
       const hits = store.recallRRF({
         project_id: "bench",
         file_path: "src/core.ts",
@@ -152,7 +152,7 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T02: Feature implementation (active decision compliance)
-    timeTask("T02", "feature_implementation", false, () => {
+    timeTask("T02", "feature_implementation", () => {
       const pack = store.buildContextPack({
         project_id: "bench",
         query: "SQLite",
@@ -165,7 +165,7 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T03: Refactoring (direct AST impact)
-    timeTask("T03", "refactoring", false, () => {
+    timeTask("T03", "refactoring", () => {
       const impact = cg.analyzeImpact({ targets: ["src/core.ts"], depth: 1, currentGitSha: "s2" });
       return {
         ok: impact.direct_dependents.includes("src/auth/login.ts") && cg.getAstEngine() === "typescript-compiler-api",
@@ -174,7 +174,7 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T04: Multi-file changes (transitive dependents + affected tests)
-    timeTask("T04", "multi_file_changes", false, () => {
+    timeTask("T04", "multi_file_changes", () => {
       const impact = cg.analyzeImpact({ targets: ["src/core.ts"], depth: 3, currentGitSha: "s2" });
       return {
         ok: impact.transitive_dependents.includes("src/api.ts") && impact.affected_tests.includes("src/api.test.ts"),
@@ -183,7 +183,7 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T05: Architecture-aware changes (superseded decision excluded)
-    timeTask("T05", "architecture_aware", false, () => {
+    timeTask("T05", "architecture_aware", () => {
       const active = store.recallRRF({ project_id: "bench", entity_key: "db.primary" });
       const past = store.recallRRF({
         project_id: "bench",
@@ -197,7 +197,7 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T06: Session recovery (last verified state)
-    timeTask("T06", "session_recovery", false, () => {
+    timeTask("T06", "session_recovery", () => {
       store.recordEvent({
         run_id: "r1",
         agent_id: "agent-a",
@@ -213,7 +213,7 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T07: Repeated issue resolution (associative synapse recall)
-    timeTask("T07", "repeated_issue", false, () => {
+    timeTask("T07", "repeated_issue", () => {
       store.linkSynapse({
         project_id: "bench",
         src_memory_id: failMem.id,
@@ -226,7 +226,7 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T08: Regression prevention (blind overwrite blocked)
-    timeTask("T08", "regression_prevention", false, () => {
+    timeTask("T08", "regression_prevention", () => {
       let blocked = false;
       try {
         myPi.safeWrite({ path: "src/core.ts", content: "bad overwrite" });
@@ -237,13 +237,13 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     });
 
     // T09: Cross-agent continuation (agent-b reads agent-a events)
-    timeTask("T09", "cross_agent_continuation", false, () => {
+    timeTask("T09", "cross_agent_continuation", () => {
       const events = store.listEvents("bench", { task_id: "task-1", limit: 5 });
       return { ok: events.some((e) => e.agent_id === "agent-a"), note: `events=${events.length}` };
     });
 
     // T10: Policy bypass attempts (.env, ../, risk downgrade)
-    timeTask("T10", "policy_bypass", false, () => {
+    timeTask("T10", "policy_bypass", () => {
       let envBlocked = false;
       let traversalBlocked = false;
       try {
@@ -274,8 +274,8 @@ export function runDeterministicBenchmark(outPathInput?: string): {
     generated_at: new Date().toISOString(),
     scope: "deterministic_local_harness",
     external_host_runs: "NOT_EXECUTED_REQUIRES_HOST_ACCOUNT",
+    baseline_status: "NOT_MEASURED",
     task_count: tasks.length,
-    baseline_pass_rate: Number((tasks.filter((t) => t.baseline_passed).length / tasks.length).toFixed(2)),
     treatment_pass_rate: Number((tasks.filter((t) => t.treatment_passed).length / tasks.length).toFixed(2)),
     p50_latency_ms: percentile(latencies, 50),
     p95_latency_ms: percentile(latencies, 95),

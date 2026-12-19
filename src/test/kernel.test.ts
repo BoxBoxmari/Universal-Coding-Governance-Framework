@@ -78,7 +78,11 @@ test("AuditLogger maintains verifiable hash chain and detects tampering", () => 
       status: "READY",
       summary: "second",
     });
-    assert.deepEqual(logger.verifyChain(), { valid: true, count: 2 });
+    assert.deepEqual(logger.verifyChain(), {
+      valid: true,
+      count: 2,
+      checkpoint_verified: true,
+    });
 
     const logPath = path.join(tmp, ".ucgf", "audit", "audit.jsonl");
     const tampered = fs.readFileSync(logPath, "utf8").replace("first", "tampered");

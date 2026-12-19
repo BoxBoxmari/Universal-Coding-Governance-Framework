@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS synapses (
   weight REAL NOT NULL DEFAULT 0.5,
   reinforce_count INTEGER NOT NULL DEFAULT 1,
   last_activated_at TEXT NOT NULL,
+  last_decayed_at TEXT,
   created_at TEXT NOT NULL,
   UNIQUE(project_id, src_memory_id, dst_memory_id, synapse_type)
 );
@@ -167,7 +168,40 @@ export class MemoryStore {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    // issue #14: concurrent writers (MCP server + CLI hook + agents) must wait
+    // for the SQLite lock instead of failing immediately with "database is locked".
+    this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec(SCHEMA_SQL);
+    this.migrateSchema();
+  }
+
+  /** Additive migrations for databases created by earlier versions. */
+  private migrateSchema(): void {
+    // issue #14/#2: serialize the check-and-alter across processes. Two fresh
+    // processes opening an old DB must not both observe the column missing.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const columns = this.db.prepare("PRAGMA table_info(synapses)").all() as Array<{ name: string }>;
+      if (!columns.some((c) => c.name === "last_decayed_at")) {
+        try {
+          this.db.exec("ALTER TABLE synapses ADD COLUMN last_decayed_at TEXT");
+        } catch (err) {
+          // Defensive for older SQLite builds/lock modes: a concurrent migrator
+          // already added it, which satisfies this migration.
+          if (!(err instanceof Error) || !err.message.includes("duplicate column name")) {
+            throw err;
+          }
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // transaction may already be rolled back on fatal errors
+      }
+      throw err;
+    }
   }
 
   public close(): void {
@@ -179,6 +213,31 @@ export class MemoryStore {
       | { integrity_check?: string }
       | undefined;
     return row?.integrity_check === "ok";
+  }
+
+  /**
+   * issue #12: validate a backup/restore candidate without modifying it.
+   * Opened read-only so verification cannot create WAL/SHM side files.
+   */
+  public static verifyDatabaseFile(dbPath: string): { ok: boolean; detail: string } {
+    if (!fs.existsSync(dbPath)) return { ok: false, detail: "missing file" };
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const row = db.prepare("PRAGMA integrity_check").get() as
+        | { integrity_check?: string }
+        | undefined;
+      const detail = row?.integrity_check ?? "no result";
+      return { ok: detail === "ok", detail };
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // closing a failed read-only handle must not mask the integrity result
+      }
+    }
   }
 
   /**
@@ -494,7 +553,7 @@ export class MemoryStore {
          FROM memory_history h
          JOIN memories m ON m.id = h.memory_id
          WHERE m.project_id = ? AND h.memory_id = ?
-         ORDER BY h.changed_at ASC`,
+         ORDER BY h.changed_at ASC, h.rowid ASC`,
       )
       .all(projectId, memoryId) as Array<{
       id: string;
@@ -555,7 +614,7 @@ export class MemoryStore {
       .prepare(
         `SELECT m.* FROM memories m
          WHERE ${where.join(" AND ")}
-         ORDER BY m.valid_at DESC`,
+         ORDER BY m.valid_at DESC, m.rowid DESC`,
       )
       .all(...args) as unknown as MemoryRecord[];
 
@@ -667,7 +726,7 @@ export class MemoryStore {
       .prepare(
         `SELECT * FROM execution_events
          WHERE ${where.join(" AND ")}
-         ORDER BY created_at DESC LIMIT ?`,
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
       )
       .all(...args) as unknown as ExecutionEventRecord[];
   }
@@ -734,26 +793,50 @@ export class MemoryStore {
     const halfLife = params.half_life_days ?? 30;
     const minWeight = params.min_weight ?? 0.05;
     const nowMs = params.now_iso ? Date.parse(params.now_iso) : Date.now();
+    const nowIso = new Date(nowMs).toISOString();
 
-    const rows = this.db
-      .prepare("SELECT id, weight, last_activated_at FROM synapses WHERE project_id = ?")
-      .all(params.project_id) as Array<{ id: string; weight: number; last_activated_at: string }>;
-
+    // issue #11: decay is measured from the later of activation and the last
+    // decay application, otherwise every repeated run compounds the same elapsed
+    // time again. Acquire the write lock BEFORE reading so a concurrent
+    // linkSynapse reinforcement cannot be overwritten from a stale snapshot.
     let decayed = 0;
     let pruned = 0;
-    for (const r of rows) {
-      const elapsedDays = Math.max(0, (nowMs - Date.parse(r.last_activated_at)) / 86_400_000);
-      if (elapsedDays < 0.001) continue;
-      const newWeight = Number((r.weight * Math.pow(0.5, elapsedDays / halfLife)).toFixed(4));
-      if (newWeight < minWeight) {
-        this.db.prepare("DELETE FROM synapses WHERE id = ? AND project_id = ?").run(r.id, params.project_id);
-        pruned += 1;
-      } else {
-        this.db
-          .prepare("UPDATE synapses SET weight = ? WHERE id = ? AND project_id = ?")
-          .run(newWeight, r.id, params.project_id);
-        decayed += 1;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db
+        .prepare(
+          "SELECT id, weight, last_activated_at, last_decayed_at FROM synapses WHERE project_id = ?",
+        )
+        .all(params.project_id) as Array<{
+        id: string;
+        weight: number;
+        last_activated_at: string;
+        last_decayed_at: string | null;
+      }>;
+      for (const r of rows) {
+        const baseIso =
+          r.last_decayed_at && Date.parse(r.last_decayed_at) > Date.parse(r.last_activated_at)
+            ? r.last_decayed_at
+            : r.last_activated_at;
+        const elapsedDays = Math.max(0, (nowMs - Date.parse(baseIso)) / 86_400_000);
+        if (elapsedDays < 0.001) continue;
+        const newWeight = Number((r.weight * Math.pow(0.5, elapsedDays / halfLife)).toFixed(4));
+        if (newWeight < minWeight) {
+          this.db.prepare("DELETE FROM synapses WHERE id = ? AND project_id = ?").run(r.id, params.project_id);
+          pruned += 1;
+        } else {
+          this.db
+            .prepare(
+              "UPDATE synapses SET weight = ?, last_decayed_at = ? WHERE id = ? AND project_id = ?",
+            )
+            .run(newWeight, nowIso, r.id, params.project_id);
+          decayed += 1;
+        }
       }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
     }
     return { decayed, pruned };
   }
@@ -870,14 +953,14 @@ export class MemoryStore {
           .prepare(
             `SELECT * FROM execution_events
              WHERE project_id = ? AND task_id = ? AND tool_name = 'ucgf_verify_gate' AND outcome = 'ok'
-             ORDER BY created_at DESC LIMIT 1`,
+             ORDER BY created_at DESC, rowid DESC LIMIT 1`,
           )
           .get(projectId, taskId)
       : this.db
           .prepare(
             `SELECT * FROM execution_events
              WHERE project_id = ? AND tool_name = 'ucgf_verify_gate' AND outcome = 'ok'
-             ORDER BY created_at DESC LIMIT 1`,
+             ORDER BY created_at DESC, rowid DESC LIMIT 1`,
           )
           .get(projectId);
     return (row as unknown as ExecutionEventRecord) ?? null;
@@ -889,14 +972,14 @@ export class MemoryStore {
           .prepare(
             `SELECT * FROM execution_events
              WHERE project_id = ? AND task_id = ? AND tool_name = 'ucgf_verify_gate'
-             ORDER BY created_at DESC LIMIT 1`,
+             ORDER BY created_at DESC, rowid DESC LIMIT 1`,
           )
           .get(projectId, taskId)
       : this.db
           .prepare(
             `SELECT * FROM execution_events
              WHERE project_id = ? AND tool_name = 'ucgf_verify_gate'
-             ORDER BY created_at DESC LIMIT 1`,
+             ORDER BY created_at DESC, rowid DESC LIMIT 1`,
           )
           .get(projectId);
     return (row as unknown as ExecutionEventRecord) ?? null;

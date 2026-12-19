@@ -1,6 +1,127 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+
+const BUNDLE_DIR_MARKER_NAME = "ucgf-windows-offline";
+
+function isSameOrInside(parent: string, child: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+function isUcgfBundleDir(dir: string): boolean {
+  const manifestPath = path.join(dir, "manifest.json");
+  if (!fs.existsSync(manifestPath)) return false;
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  } catch {
+    return false;
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return false;
+  const parsed = manifest as { name?: unknown; sha256?: unknown; total_files?: unknown };
+  if (parsed.name !== BUNDLE_DIR_MARKER_NAME) return false;
+  if (!parsed.sha256 || typeof parsed.sha256 !== "object" || Array.isArray(parsed.sha256)) {
+    return false;
+  }
+  const checksums = parsed.sha256 as Record<string, unknown>;
+  const entries = Object.entries(checksums);
+  if (entries.length === 0 || parsed.total_files !== entries.length) return false;
+
+  const expectedFiles = new Set<string>();
+  for (const [rel, hash] of entries) {
+    if (typeof rel !== "string" || typeof hash !== "string" || !/^[0-9a-f]{64}$/i.test(hash)) {
+      return false;
+    }
+    if (
+      rel.startsWith("/") ||
+      rel.includes("\\") ||
+      rel.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
+    ) {
+      return false;
+    }
+    expectedFiles.add(rel);
+    const abs = path.join(dir, ...rel.split("/"));
+    try {
+      if (!fs.statSync(abs).isFile()) return false;
+      const actual = createHash("sha256").update(fs.readFileSync(abs)).digest("hex");
+      if (actual !== hash.toLowerCase()) return false;
+    } catch {
+      return false;
+    }
+  }
+
+  // Every file present must be covered by manifest checksums (no spoofed extras).
+  const walk = (current: string, relBase: string): boolean => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      const abs = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        if (!walk(abs, rel)) return false;
+      } else if (entry.isFile()) {
+        if (rel !== "manifest.json" && !expectedFiles.has(rel)) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  try {
+    return walk(dir, "");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * issue #8: `ucgf bundle <dir>` recursively deletes `<dir>` before writing.
+ * Refuse anything that could wipe user data: the workspace root or any
+ * ancestor of it, the home directory or an ancestor, a filesystem root, or a
+ * non-empty directory that is not a previous UCGF bundle.
+ */
+export function assertSafeBundleTarget(workspaceRoot: string, bundleDirInput: string): string {
+  const bundleDir = path.resolve(bundleDirInput);
+  const ws = path.resolve(workspaceRoot);
+  const home = path.resolve(os.homedir());
+  if (isSameOrInside(bundleDir, ws)) {
+    throw new Error(
+      `Refusing bundle output ${bundleDir}: it is the workspace root or one of its ancestors`,
+    );
+  }
+  if (isSameOrInside(bundleDir, home)) {
+    throw new Error(
+      `Refusing bundle output ${bundleDir}: it is the home directory or one of its ancestors`,
+    );
+  }
+  if (path.dirname(bundleDir) === bundleDir) {
+    throw new Error(`Refusing bundle output ${bundleDir}: filesystem root`);
+  }
+  // issue #8: copying workspace dist/node_modules into a target nested inside
+  // those trees makes copyDirFiltered recurse into its own output forever.
+  if (
+    isSameOrInside(path.join(ws, "dist"), bundleDir) ||
+    isSameOrInside(path.join(ws, "node_modules"), bundleDir)
+  ) {
+    throw new Error(
+      `Refusing bundle output ${bundleDir}: target is inside workspace dist/ or node_modules/`,
+    );
+  }
+  if (fs.existsSync(bundleDir)) {
+    if (!fs.statSync(bundleDir).isDirectory()) {
+      throw new Error(`Refusing bundle output ${bundleDir}: path exists and is not a directory`);
+    }
+    if (fs.readdirSync(bundleDir).length > 0 && !isUcgfBundleDir(bundleDir)) {
+      throw new Error(
+        `Refusing bundle output ${bundleDir}: non-empty directory is not a previous UCGF bundle (missing manifest.json name=${BUNDLE_DIR_MARKER_NAME})`,
+      );
+    }
+  }
+  return bundleDir;
+}
 
 export interface SbomComponent {
   type: "library";
@@ -188,7 +309,8 @@ export function buildWindowsOfflineBundle(
   launcher_path: string;
   file_count: number;
 } {
-  const bundleDir = path.resolve(
+  const bundleDir = assertSafeBundleTarget(
+    workspaceRoot,
     outDirInput ?? path.join(workspaceRoot, ".ucgf", "release", "ucgf-windows-offline"),
   );
   if (fs.existsSync(bundleDir)) {
@@ -272,7 +394,7 @@ node "$BundleRoot\\dist\\cli\\index.js" doctor
   walkBundle(bundleDir);
 
   const manifest = {
-    name: "ucgf-windows-offline",
+    name: BUNDLE_DIR_MARKER_NAME,
     version: "1.0.0",
     created_at: new Date().toISOString(),
     node_required: ">=24.0.0",

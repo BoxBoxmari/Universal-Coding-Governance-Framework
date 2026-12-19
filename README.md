@@ -9,8 +9,6 @@
 [![MCP Surface](https://img.shields.io/badge/MCP_Tools-6_Facade-6E56CF)](https://modelcontextprotocol.io/)
 [![SQLite](https://img.shields.io/badge/SQLite-node%3Asqlite_%2B_FTS5-003B57?logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
 [![Offline First](https://img.shields.io/badge/Egress-0_Outbound_Offline-16A34A)](#privacy--enforcement-boundaries)
-[![Tests](https://img.shields.io/badge/tests-30%2F30_passing-16A34A)](#verification-metrics)
-[![Red Team](https://img.shields.io/badge/Red_Team-25%2F25_blocked-DC2626)](#security--red-team-verification)
 [![SBOM](https://img.shields.io/badge/SBOM-CycloneDX_1.5_%7C_0_copyleft-0EA5E9)](#sbom--offline-windows-bundle)
 
 UCGF gives AI Coding Agents (Claude Code, Codex, Cursor, OpenCode, or any MCP-compatible host) a single local governance and memory layer with **no auxiliary LLM**, **no cloud dependency**, **no embedding API**, and **no external vector or graph database**.
@@ -118,7 +116,7 @@ node dist/cli/index.js verify --profile STANDARD
 | `ucgf bundle [outDir]` | Build offline Windows bundle with `install-ucgf.ps1`, SBOM, and SHA-256 `manifest.json` |
 | `ucgf benchmark [outFile]` | Run 10-task deterministic local harness (`T01`–`T10`) |
 | `ucgf stress [outFile]` | Run 6-phase stress test (SQLite, RRF, neural-memory, audit chain, AST, guarded writes) |
-| `ucgf uat [outFile]` | Run A/B comparison (4 scenarios) and full CLI + MCP stdio UAT (13 checks) |
+| `ucgf uat [outFile]` | Run A/B scenario harness (4 UCGF-arm scenarios; baseline `NOT_MEASURED`) and full CLI + MCP stdio UAT (13 checks) |
 | `ucgf redteam [outFile]` | Run 25-attack security suite across traversal, symlinks, injection, isolation, and hooks |
 | `ucgf backup [dir]` / `ucgf restore <file>` | Offline backup and restore of `.ucgf/ucgf.db` |
 | `ucgf serve` | Start MCP server over stdio |
@@ -131,7 +129,7 @@ Measured locally on Node.js `v26.15.1` (Windows):
 
 | Suite | Result | Key Metrics |
 |---|---|---|
-| Unit / Contract / E2E (`npm test`) | **30/30 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark, and POST-001..004 audit regression scenarios |
+| Unit / Contract / E2E (`npm test`) | **45/45 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark, POST-001..004 and issue #1–#15 regression scenarios |
 | Offline Zero-Egress (`npm run test:offline`) | **PASS** | `0` outbound attempts across `fetch`, `http`, `https`, `net`, `dns` |
 | Stress Test (`npm run stress`) | **6/6 PASS** | `7.84s` total, `93.16 MB` peak RSS, `27.13 MB` heap used |
 | ↳ `sqlite_memory_write_fts` | 400 ops | `122.6 ops/s`, p50 `7.75ms`, p95 `12.44ms`, `integrity=ok` |
@@ -140,10 +138,12 @@ Measured locally on Node.js `v26.15.1` (Windows):
 | ↳ `events_and_audit_hash_chain` | 500 ops | `262.4 ops/s`, p50 `3.55ms`, p95 `5.40ms`, 300/300 hash-chain valid |
 | ↳ `codegraph_ast_60_modules` | 60 ops | `280.5 ops/s`, index `213.3ms`, query p95 `0.011ms` |
 | ↳ `mypi_guarded_writes` | 100 ops | `263.1 ops/s`, p95 `4.75ms`, 20/20 stale-hash writes rejected |
-| A/B & UAT (`npm run uat`) | **4/4 A/B · 13/13 UAT** | Live CLI + live MCP stdio lifecycle |
+| A/B & UAT (`npm run uat`) | **4/4 UCGF arm · 13/13 UAT** | Baseline not executed (`NOT_MEASURED`); live CLI + live MCP stdio lifecycle |
 | Benchmark (`npm run benchmark`) | **10/10 PASS** | Local deterministic harness (`p50: 1.09ms`, `p95: 196.79ms`, `total: 328.19ms`) |
 
-> **Scope note:** The 10-task benchmark executes a local deterministic harness (`external_host_runs: "NOT_EXECUTED_REQUIRES_HOST_ACCOUNT"`). Live token/pass-rate comparisons inside commercial Claude Code / Cursor / Codex UI sessions are not included in those numbers.
+> **Scope note:** The 10-task benchmark executes a local deterministic harness (`external_host_runs: "NOT_EXECUTED_REQUIRES_HOST_ACCOUNT"`, `baseline_status: "NOT_MEASURED"`). No baseline agent was executed, so the report omits a `baseline_pass_rate`; only the UCGF treatment arm is measured. Live token/pass-rate comparisons inside commercial Claude Code / Cursor / Codex UI sessions are not included in those numbers.
+>
+> **Cross-platform verification:** the CI workflow runs `verify-and-package` on Windows (including the offline bundle) and `verify-cross-platform` on Ubuntu and macOS; every job runs typecheck, tests, offline checks, stress, UAT, red team, benchmark, SBOM, policy init, and the verify gate. README badges are limited to CI status and static descriptors rather than hardcoded local pass counts.
 
 ---
 
@@ -163,7 +163,7 @@ npm run sbom    # Generates .ucgf/release/sbom.cdx.json & license-audit.json
 npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.ps1 + manifest.json
 ```
 
-- **Audited dependencies (`npm run sbom`):** `98` packages (`95` runtime, `3` dev) — **0 copyleft**, **0 unknown licenses** (`MIT: 87`, `ISC: 7`, `BSD-3-Clause: 2`, `BSD-2-Clause: 1`, `Apache-2.0: 1`).
+- **Audited dependencies (`npm run sbom`):** `98` packages (`96` runtime, `2` dev) — **0 copyleft**, **0 unknown licenses** (`MIT: 87`, `ISC: 7`, `BSD-3-Clause: 2`, `BSD-2-Clause: 1`, `Apache-2.0: 1`).
 - **Offline bundle (`npm run bundle`):** `3,756` files packaged with SHA-256 checksums in `manifest.json` and a PowerShell installer (`install-ucgf.ps1`) enforcing `Node.js >= 24.0.0`.
 
 ---
@@ -175,7 +175,7 @@ npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.p
   - `ADVISORY_ONLY` — no Git hook or host hook installed.
   - `ENFORCEMENT_PARTIAL` — Git `pre-commit` hook or local host hook configs are installed (`host_enforcement_verified: false`). Host hooks still depend on host cooperation, and `git commit --no-verify` bypasses local Git hooks.
   - `HOST_ENFORCED` — reserved for dynamically verified host enforcement (not claimed from static file presence alone).
-- **Task-attestation boundary:** a HIGH_RISK/CRITICAL write gate accepts a task whose existence and `status` are declared in a `.knowns/tasks/*.md` file. This is friction plus an audit trail, not a cryptographic approval: an actor who can write into `.knowns/` (or run raw shell) can self-attest a task. Treat the gate as advisory governance against accidental unsafe writes, not as a security boundary against a malicious agent with workspace write access.
+- **Task-attestation boundary:** a HIGH_RISK/CRITICAL write gate accepts only a task with an explicit `status: approved` frontmatter entry in `.knowns/tasks/*.md` (missing status defaults to `draft`), together with a revision-bound `ucgf_impact_check`. This is friction plus an audit trail, not a cryptographic approval: an actor who can write into `.knowns/` (or run raw shell) can self-attest a task. Treat the gate as advisory governance against accidental unsafe writes, not as a security boundary against a malicious agent with workspace write access.
 - **Policy lifecycle:** `.ucgf/policy.json` is loaded once when the MCP server starts. Editing the policy while a server is running is fail-closed: authorization/verification/impact tools return `POLICY_CHANGED_REQUIRES_RESTART` until the MCP server is restarted, and the verify gate re-checks the policy hash both before running checks and after computing the evidence fingerprint — so a `READY` verdict can never be produced from a stale in-memory policy while binding evidence to a fresh policy hash.
 - **Snapshot digest scope:** untracked-file coverage in the diff-bound digest requires a Git repository (only `HEAD`, policy hash, status and diffs are bound otherwise). Whole-workspace binding outside a Git repo is not claimed.
 - **Concurrency note:** SQLite runs in `WAL` mode. Multi-process stress testing with 10–20 concurrent MCP stdio writers sharing a single `ucgf.db` has not yet been benchmarked.
@@ -184,8 +184,8 @@ npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.p
 
 ## CI/CD Pipeline
 
-[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `windows-latest` (Node.js 24) for every push and PR to `main`/`master`:
-`npm ci` → `typecheck` → `build` → `test` → `test:offline` → `stress` → `uat` → `security:redteam` → `benchmark` → `sbom` → `bundle` → `verify --profile STANDARD` → upload release & audit artifacts.
+[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs `verify-and-package` on `windows-latest` and `verify-cross-platform` on `ubuntu-latest` and `macos-latest` (Node.js 24) for every push to `main`/`master` and every pull request:
+`npm ci` → `typecheck` → `build` → `test` → `test:offline` → `stress` → `uat` → `security:redteam` → `benchmark` → `sbom` → `bundle` (Windows only) → `verify --profile STANDARD` → upload release & audit artifacts.
 
 ---
 

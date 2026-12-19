@@ -10,6 +10,10 @@ permissions:
   contents: read
 
 jobs:
+  # Required status check context for branch protection on main. Keep the job
+  # name `verify-and-package` stable; cross-platform coverage lives in the
+  # `verify-cross-platform` matrix job below so this check name is not suffixed
+  # with the runner OS.
   verify-and-package:
     runs-on: windows-latest
     steps:
@@ -64,7 +68,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ucgf-ci-artifacts
+          name: ucgf-ci-artifacts-windows-latest
           path: |
             .ucgf/release/sbom.cdx.json
             .ucgf/release/license-audit.json
@@ -73,3 +77,72 @@ jobs:
             .ucgf/release/uat-ab-report.json
             .ucgf/release/redteam-report.json
             .ucgf/evidence/
+          if-no-files-found: ignore
+
+  # issue #5: run the full verification suite on Linux and macOS so
+  # case-sensitivity, symlink, and shell differences are caught in CI.
+  verify-cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Unit, Contract & E2E Tests
+        run: npm test
+
+      - name: Offline Zero-Egress Verification
+        run: npm run test:offline
+
+      - name: Stress Test Suite
+        run: npm run stress
+
+      - name: A/B Testing & Full UAT
+        run: npm run uat
+
+      - name: Red Team Security Exercise
+        run: npm run security:redteam
+
+      - name: Deterministic 10-Task Benchmark
+        run: npm run benchmark
+
+      - name: Generate CycloneDX 1.5 SBOM & License Audit
+        run: npm run sbom
+
+      - name: Initialize UCGF Policy & Verify Gate
+        run: |
+          node dist/cli/index.js init
+          node dist/cli/index.js verify --profile STANDARD
+
+      - name: Upload Release & Audit Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ucgf-ci-artifacts-${{ matrix.os }}
+          path: |
+            .ucgf/release/sbom.cdx.json
+            .ucgf/release/license-audit.json
+            .ucgf/release/benchmark-report.json
+            .ucgf/release/stress-report.json
+            .ucgf/release/uat-ab-report.json
+            .ucgf/release/redteam-report.json
+            .ucgf/evidence/
+          if-no-files-found: ignore

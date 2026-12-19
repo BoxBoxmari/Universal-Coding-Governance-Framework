@@ -9,7 +9,15 @@ const RISK_ORDER: Record<RiskProfile, number> = {
   CRITICAL: 4,
 };
 
+export function isRiskProfile(value: unknown): value is RiskProfile {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(RISK_ORDER, value);
+}
+
 export function maxRisk(a: RiskProfile, b: RiskProfile): RiskProfile {
+  if (!isRiskProfile(a) || !isRiskProfile(b)) {
+    // Fail closed: an unknown profile must never silently win the comparison.
+    throw new Error(`Unknown risk profile: ${String(!isRiskProfile(a) ? a : b)}`);
+  }
   return RISK_ORDER[a] >= RISK_ORDER[b] ? a : b;
 }
 

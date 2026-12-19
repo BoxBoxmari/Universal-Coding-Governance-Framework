@@ -1,10 +1,10 @@
-import { execSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { PolicyConfig, RiskProfile, Verdict } from "../contracts/types.js";
-import { getChangedFiles, getDiffSha256, getGitSha, getPolicySha256 } from "../adapters/git-utils.js";
-import { classifyFiles, resolveRiskProfile } from "../kernel/risk-classifier.js";
+import { getChangedFilesResult, getDiffSha256, getGitSha, getPolicySha256 } from "../adapters/git-utils.js";
+import { classifyFiles, isRiskProfile, resolveRiskProfile } from "../kernel/risk-classifier.js";
 
 export interface CheckExecutionResult {
   name: string;
@@ -12,6 +12,8 @@ export interface CheckExecutionResult {
   exit_code: number;
   duration_ms: number;
   output_tail: string;
+  /** issue #13: distinguishes a real failure from an inconclusive run. */
+  status?: "passed" | "failed" | "timeout" | "output_overflow" | "signaled";
 }
 
 export interface VerifyGateResult {
@@ -44,9 +46,16 @@ export function runVerifyGate(params: {
     params.expectedPolicySha !== undefined &&
     getPolicySha256(params.workspaceRoot) !== params.expectedPolicySha;
 
-  const changed = getChangedFiles(params.workspaceRoot);
+  const changedResult = getChangedFilesResult(params.workspaceRoot);
+  const statusKnown = changedResult.ok;
+  const changed = changedResult.files;
   const computedProfile = classifyFiles(changed, params.policy);
-  const effectiveProfile = resolveRiskProfile(computedProfile, params.requestedProfile);
+  // issue #4: an unknown requested profile must never bypass checks.
+  const invalidRequested =
+    params.requestedProfile !== undefined && !isRiskProfile(params.requestedProfile);
+  const effectiveProfile = invalidRequested
+    ? computedProfile
+    : resolveRiskProfile(computedProfile, params.requestedProfile);
 
   const requiredChecks = params.policy.required_checks_by_profile[effectiveProfile] ?? [];
   const requestedChecks =
@@ -56,12 +65,16 @@ export function runVerifyGate(params: {
 
   // If the policy drifted before the gate ran, do not execute any checks under a
   // stale rule set (commands are trusted policy content); emit INCOMPLETE instead.
+  // Likewise if git status failed, the changed set is unknown: skip checks.
   const driftAtStart = policyDrifted();
-  const checksToRun = driftAtStart ? [] : requestedChecks;
+  const checksToRun = driftAtStart || invalidRequested || !statusKnown ? [] : requestedChecks;
 
   const diffBefore = getDiffSha256(params.workspaceRoot);
   const results: CheckExecutionResult[] = [];
   const missing: string[] = [];
+  const inconclusive: string[] = [];
+  if (invalidRequested) missing.push(`invalid_risk_profile:${String(params.requestedProfile)}`);
+  const timeoutMs = params.timeoutMs ?? 120_000;
 
   for (const checkName of checksToRun) {
     const cmd = params.policy.allowed_verify_commands[checkName];
@@ -71,31 +84,51 @@ export function runVerifyGate(params: {
     }
 
     const start = Date.now();
-    try {
-      const out = execSync(cmd, {
-        cwd: params.workspaceRoot,
-        encoding: "utf8",
-        timeout: params.timeoutMs ?? 120_000,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
-      results.push({
-        name: checkName,
-        command: cmd,
-        exit_code: 0,
-        duration_ms: Date.now() - start,
-        output_tail: out.slice(-500),
-      });
-    } catch (err: unknown) {
-      const e = err as { status?: number; stdout?: string; stderr?: string; message?: string };
-      results.push({
-        name: checkName,
-        command: cmd,
-        exit_code: typeof e.status === "number" ? e.status : 1,
-        duration_ms: Date.now() - start,
-        output_tail: `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message ?? ""}`.slice(-500),
-      });
+    // issue #13: large check output must not be misreported as a failed check
+    // (execSync's 1 MiB default throws ENOBUFS), and timeouts/signals are
+    // inconclusive rather than failures.
+    const res = spawnSync(cmd, {
+      cwd: params.workspaceRoot,
+      shell: true,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const tail = `${res.stdout ?? ""}\n${res.stderr ?? ""}\n${res.error?.message ?? ""}`.slice(-500);
+    let status: CheckExecutionResult["status"];
+    let exitCode: number;
+    if (res.error) {
+      const code = (res.error as NodeJS.ErrnoException).code;
+      if (code === "ETIMEDOUT") {
+        status = "timeout";
+        exitCode = -1;
+        inconclusive.push(`check_timeout:${checkName}`);
+      } else if (code === "ENOBUFS") {
+        status = "output_overflow";
+        exitCode = -1;
+        inconclusive.push(`check_output_overflow:${checkName}`);
+      } else {
+        status = "failed";
+        exitCode = 1;
+      }
+    } else if (res.signal) {
+      status = "signaled";
+      exitCode = -1;
+      inconclusive.push(`check_signaled:${checkName}:${res.signal}`);
+    } else {
+      exitCode = res.status ?? 1;
+      status = exitCode === 0 ? "passed" : "failed";
     }
+    results.push({
+      name: checkName,
+      command: cmd,
+      exit_code: exitCode,
+      duration_ms: Date.now() - start,
+      output_tail: tail,
+      status,
+    });
   }
 
   const diffAfter = getDiffSha256(params.workspaceRoot);
@@ -109,8 +142,17 @@ export function runVerifyGate(params: {
   } else if (diffBefore !== diffAfter) {
     missing.push("workspace_modified_during_verification");
     verdict = "INCOMPLETE";
-  } else if (results.some((r) => r.exit_code !== 0)) {
+  } else if (!statusKnown) {
+    missing.push("changed_files_unknown_git_status_failed");
+    verdict = "INCOMPLETE";
+  } else if (
+    results.some((r) => r.status === "failed" || (r.status === undefined && r.exit_code !== 0))
+  ) {
+    // A real check failure outranks inconclusive runs (timeouts/overflow).
     verdict = "BLOCKED";
+  } else if (inconclusive.length > 0) {
+    missing.push(...inconclusive);
+    verdict = "INCOMPLETE";
   } else if (missing.length > 0) {
     verdict = "INCOMPLETE";
   } else if (effectiveProfile === "CRITICAL") {

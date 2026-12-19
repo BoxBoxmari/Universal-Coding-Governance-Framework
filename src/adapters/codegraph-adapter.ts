@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { parseTsWithAst, type AstDiagnostic } from "./ts-ast-engine.js";
@@ -27,6 +28,12 @@ const IGNORE_DIRS = new Set([
   ".opencode",
   "__pycache__",
   "target",
+  ".venv",
+  "venv",
+  "vendor",
+  "build",
+  "coverage",
+  ".next",
 ]);
 
 const TS_IMPORT_RE =
@@ -44,16 +51,122 @@ function normalizePosix(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
-function walkSourceFiles(root: string, dir: string, acc: string[]): void {
+function walkSourceFiles(
+  root: string,
+  dir: string,
+  acc: string[],
+  prefix = "",
+): void {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
       if (IGNORE_DIRS.has(entry.name)) continue;
-      walkSourceFiles(root, path.join(dir, entry.name), acc);
+      walkSourceFiles(root, path.join(dir, entry.name), acc, prefix);
     } else if (SOURCE_EXTENSIONS.has(path.extname(entry.name))) {
-      acc.push(normalizePosix(path.relative(root, path.join(dir, entry.name))));
+      acc.push(prefix + normalizePosix(path.relative(root, path.join(dir, entry.name))));
     }
   }
+}
+
+function isInsideGitWorkTree(root: string): boolean {
+  // Walk ancestors for a `.git` entry (directory or worktree file). This mirrors
+  // Git's repository discovery for workspace subdirectories without spawning a
+  // process on every freshness scan, and it stays fresh after `git init`.
+  let dir = path.resolve(root);
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".git"))) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  // Git can also be pointed at a repository/worktree via environment variables
+  // even when no ancestor `.git` exists; probe Git only in that uncommon setup.
+  if (
+    !process.env.GIT_DIR &&
+    !process.env.GIT_WORK_TREE &&
+    !process.env.GIT_COMMON_DIR
+  ) {
+    return false;
+  }
+  try {
+    const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 30_000,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    return out.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * issue #14: honor `.gitignore` when the workspace is inside a git work tree
+ * (including a nested package directory with no local `.git` entry) by asking
+ * git for tracked + untracked non-ignored files. Gitlink submodules are
+ * recursed into so their sources stay indexed. Falls back to the directory walk
+ * outside git (or if git is unavailable).
+ */
+function listSourceFiles(root: string, prefix = ""): string[] {
+  if (isInsideGitWorkTree(root)) {
+    try {
+      const out = execFileSync(
+        "git",
+        [
+          "ls-files",
+          "--cached",
+          "--others",
+          "--exclude-standard",
+          "--stage",
+          "-z",
+        ],
+        {
+          cwd: root,
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+          timeout: 30_000,
+          windowsHide: true,
+        },
+      );
+      const files = new Set<string>();
+      for (const raw of out.split("\0")) {
+        if (!raw) continue;
+        // Cached entries include `<mode> <oid> <stage>\t<path>`; untracked
+        // entries are emitted as plain paths. Mode 160000 is a gitlink entry.
+        const staged = raw.match(/^(\d{6}) [0-9a-f]+ [0-3]\t([\s\S]*)$/);
+        const rel = normalizePosix(staged ? staged[2]! : raw);
+        const isGitlink = staged?.[1] === "160000";
+        if (rel.split("/").some((seg) => IGNORE_DIRS.has(seg))) continue;
+        const abs = path.join(root, rel);
+        if (isGitlink) {
+          // Gitlink submodule: git ls-files emits one entry; recurse if initialized.
+          if (fs.existsSync(path.join(abs, ".git"))) {
+            for (const subFile of listSourceFiles(abs, `${rel}/`)) {
+              files.add(subFile);
+            }
+          }
+          continue;
+        }
+        if (!SOURCE_EXTENSIONS.has(path.extname(rel))) continue;
+        try {
+          if (!fs.statSync(abs).isFile()) continue;
+        } catch {
+          // tracked but deleted on disk: not part of the current index
+          continue;
+        }
+        files.add(rel);
+      }
+      return [...files].sort().map((f) => prefix + f);
+    } catch {
+      // fall back to filesystem walk
+    }
+  }
+  const acc: string[] = [];
+  walkSourceFiles(root, root, acc, prefix);
+  return acc.sort();
 }
 
 function resolveRelativeImport(
@@ -159,6 +272,24 @@ export class CodeGraphAdapter {
   private fileContents = new Map<string, string>();
   private astEngine: "typescript-compiler-api" | "regex-fallback" = "regex-fallback";
   private files: string[] = [];
+  private batchDepth = 0;
+
+  /**
+   * issue #14: evaluate the freshness fingerprint ONCE per top-level request
+   * instead of once per getter call (context_brief with N targets used to hash
+   * the whole tree N+ times). Full-content hashing is kept deliberately: P1-A
+   * requires a same-size, same-mtime edit to invalidate the index, which an
+   * mtime/size stat cache would miss.
+   */
+  public batch<T>(currentGitSha: string | null, fn: () => T): T {
+    if (this.batchDepth === 0) this.ensureFreshIndex(currentGitSha);
+    this.batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.batchDepth -= 1;
+    }
+  }
 
   constructor(private readonly workspaceRoot: string) {}
 
@@ -177,8 +308,9 @@ export class CodeGraphAdapter {
   }
 
   private ensureFreshIndex(currentGitSha: string | null): void {
-    const currentFiles: string[] = [];
-    walkSourceFiles(this.workspaceRoot, this.workspaceRoot, currentFiles);
+    // Inside batch() the fingerprint was already evaluated for this request.
+    if (this.batchDepth > 0) return;
+    const currentFiles = listSourceFiles(this.workspaceRoot);
     const currentFp = this.computeWorkingTreeFingerprint(currentFiles);
     if (
       this.files.length === 0 ||
@@ -198,7 +330,7 @@ export class CodeGraphAdapter {
     this.fileContents = new Map();
     this.astEngine = "regex-fallback";
 
-    walkSourceFiles(this.workspaceRoot, this.workspaceRoot, this.files);
+    this.files = listSourceFiles(this.workspaceRoot);
     const fileSet = new Set(this.files);
 
     for (const rel of this.files) {
