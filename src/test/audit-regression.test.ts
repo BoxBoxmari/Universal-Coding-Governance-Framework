@@ -7,7 +7,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CodeGraphAdapter } from "../adapters/codegraph-adapter.js";
-import { getDiffSha256 } from "../adapters/git-utils.js";
+import { getDiffSha256, getProjectId } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { installHostHooks } from "../kernel/host-hooks.js";
 import { MemoryStore } from "../memory/memory-store.js";
@@ -370,6 +370,177 @@ test("P1-A: CodeGraphAdapter invalidates on same-size, same-mtime content change
     fs.utimesSync(file, fixedTime, fixedTime);
     assert.deepEqual(cg.getSymbols("src/s.ts", "s1").map((s) => s.name), ["bbb"]);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POST-001-b: a stale (different-revision) impact_check does not authorize a HIGH_RISK write", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-post001b-"));
+  const cliEntry = path.resolve("dist/cli/index.js");
+  fs.mkdirSync(path.join(tmp, ".ucgf"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, ".ucgf", "policy.json"),
+    JSON.stringify({
+      version: "1.0",
+      workspace_root: ".",
+      offline_only: true,
+      token_budget_default: 2000,
+      sensitive_paths: [".env"],
+      risk_rules: [
+        { profile: "HIGH_RISK", patterns: ["**/auth/**"] },
+        { profile: "STANDARD", patterns: ["**/*"] },
+      ],
+      allowed_verify_commands: {},
+      required_checks_by_profile: {
+        READ_ONLY: [],
+        LOW_RISK: [],
+        STANDARD: [],
+        HIGH_RISK: [],
+        CRITICAL: [],
+      },
+    }),
+    "utf8",
+  );
+
+  // Pre-seed an impact_check event bound to a DIFFERENT (stale) git revision.
+  const seededDb = new MemoryStore(path.join(tmp, ".ucgf", "ucgf.db"));
+  seededDb.recordEvent({
+    run_id: "seed-run",
+    agent_id: "audit",
+    project_id: getProjectId(tmp),
+    git_sha: "STALE_REVISION_SHA",
+    tool_name: "ucgf_impact_check",
+    files: ["src/auth/guard.ts"],
+    outcome: "ok",
+  });
+  seededDb.close();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliEntry, "serve"],
+    env: { ...process.env, UCGF_WORKSPACE: tmp },
+  });
+  const client = new Client({ name: "ucgf-post001b", version: "1.0.0" });
+  const parse = (res: Awaited<ReturnType<typeof client.callTool>>) =>
+    JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as {
+      status: string;
+      error_code: string | null;
+    };
+
+  try {
+    await client.connect(transport);
+
+    // Stale-revision impact event alone must NOT authorize a HIGH_RISK write.
+    const staleBlocked = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: {
+          path: "src/auth/guard.ts",
+          content: "export const g = 1;\n",
+          create_only: true,
+        },
+      }),
+    );
+    assert.equal(staleBlocked.status, "blocked");
+    assert.equal(staleBlocked.error_code, "GOVERNANCE_PRECONDITION_FAILED");
+    assert.equal(fs.existsSync(path.join(tmp, "src/auth/guard.ts")), false);
+
+    // A live impact_check on the CURRENT revision then authorizes the write.
+    await client.callTool({
+      name: "ucgf_impact_check",
+      arguments: { targets: ["src/auth/guard.ts"] },
+    });
+    const allowed = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: {
+          path: "src/auth/guard.ts",
+          content: "export const g = 1;\n",
+          create_only: true,
+        },
+      }),
+    );
+    assert.equal(allowed.status, "ok");
+  } finally {
+    await client.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POST-003-b: context_brief reports last verified state as invalid once the workspace/policy snapshot changes", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-post003b-"));
+  const cliEntry = path.resolve("dist/cli/index.js");
+  // Untracked-file coverage in the snapshot digest requires a Git repository
+  // (mirrors production: .ucgf/ ignored, so db/audit/evidence never pollute it).
+  execFileSync("git", ["init"], { cwd: tmp, stdio: "ignore" });
+  fs.writeFileSync(path.join(tmp, ".gitignore"), ".ucgf/\n", "utf8");
+  fs.mkdirSync(path.join(tmp, ".ucgf"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, ".ucgf", "policy.json"),
+    JSON.stringify({
+      version: "1.0",
+      workspace_root: ".",
+      offline_only: true,
+      token_budget_default: 2000,
+      sensitive_paths: [".env"],
+      risk_rules: [{ profile: "STANDARD", patterns: ["**/*"] }],
+      allowed_verify_commands: {},
+      required_checks_by_profile: {
+        READ_ONLY: [],
+        LOW_RISK: [],
+        STANDARD: [],
+        HIGH_RISK: [],
+        CRITICAL: [],
+      },
+    }),
+    "utf8",
+  );
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliEntry, "serve"],
+    env: { ...process.env, UCGF_WORKSPACE: tmp },
+  });
+  const client = new Client({ name: "ucgf-post003b", version: "1.0.0" });
+  const briefValid = async (): Promise<boolean> => {
+    const res = await client.callTool({ name: "ucgf_context_brief", arguments: {} });
+    const envelope = JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as {
+      data: { last_verified_state_currently_valid: boolean };
+    };
+    return envelope.data.last_verified_state_currently_valid;
+  };
+
+  try {
+    await client.connect(transport);
+
+    // Before any verify: no verified state -> currently valid is false.
+    assert.equal(await briefValid(), false);
+
+    // READY verify with no required checks records an ok event bound to the snapshot digest.
+    await client.callTool({
+      name: "ucgf_verify_gate",
+      arguments: { risk_profile: "READ_ONLY" },
+    });
+    assert.equal(await briefValid(), true);
+
+    // Workspace content change (new untracked file) flips the snapshot digest -> stale.
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src", "new.txt"), "changed\n", "utf8");
+    assert.equal(await briefValid(), false);
+
+    // Policy change alone also invalidates the previous claim (policy hash is bound in the digest).
+    await client.callTool({
+      name: "ucgf_verify_gate",
+      arguments: { risk_profile: "READ_ONLY" },
+    });
+    assert.equal(await briefValid(), true);
+    const policyPath = path.join(tmp, ".ucgf", "policy.json");
+    const policy = JSON.parse(fs.readFileSync(policyPath, "utf8")) as Record<string, unknown>;
+    policy.token_budget_default = 3000;
+    fs.writeFileSync(policyPath, JSON.stringify(policy, null, 2) + "\n", "utf8");
+    assert.equal(await briefValid(), false);
+  } finally {
+    await client.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

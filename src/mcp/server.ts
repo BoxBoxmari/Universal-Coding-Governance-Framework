@@ -12,7 +12,7 @@ import {
   VerifyGateInputSchema,
 } from "../contracts/tools.js";
 import { CodeGraphAdapter } from "../adapters/codegraph-adapter.js";
-import { getGitSha, getProjectId, redactSecrets } from "../adapters/git-utils.js";
+import { getDiffSha256, getGitSha, getProjectId, redactSecrets } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { MyPiAdapter } from "../adapters/my-pi-adapter.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
@@ -67,6 +67,18 @@ export function createUcgfServer(workspaceRootInput?: string): {
         budget_tokens: budget,
       });
       const lastState = memory.recallLastVerifiedState(projectId, args.task_id);
+      // POST-003: a recalled "ok" verify is only currently valid if it matches the
+      // current Git revision AND the current workspace/policy snapshot digest. The
+      // digest already binds .ucgf/policy.json content, so a policy or workspace
+      // change invalidates the previous READY claim at the MCP surface agents read.
+      const currentSha = gitSha ?? "NO_GIT";
+      const currentDiffSha256 = getDiffSha256(workspaceRoot);
+      const lastStateCurrentlyValid = Boolean(
+        lastState &&
+          lastState.outcome === "ok" &&
+          (lastState.git_sha ?? "NO_GIT") === currentSha &&
+          lastState.diff_sha256 === currentDiffSha256,
+      );
       const recentEvents = memory.listEvents(projectId, { task_id: args.task_id, limit: 5 });
       const symbolOverview: Record<string, unknown> = {};
       for (const f of args.target_files ?? []) {
@@ -101,6 +113,7 @@ export function createUcgfServer(workspaceRootInput?: string): {
             entity_keys: pack.entity_keys,
             symbol_overview: symbolOverview,
             last_verified_state: lastState,
+            last_verified_state_currently_valid: lastStateCurrentlyValid,
             recent_events: recentEvents,
             token_estimate: pack.token_estimate,
           },
