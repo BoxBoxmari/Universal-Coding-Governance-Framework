@@ -544,3 +544,111 @@ test("POST-003-b: context_brief reports last verified state as invalid once the 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("POST-003-c: policy changed while the MCP server runs fails closed (no READY under a stale policy)", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-post003c-"));
+  const cliEntry = path.resolve("dist/cli/index.js");
+  execFileSync("git", ["init"], { cwd: tmp, stdio: "ignore" });
+  fs.writeFileSync(path.join(tmp, ".gitignore"), ".ucgf/\n", "utf8");
+  fs.mkdirSync(path.join(tmp, ".ucgf"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, ".ucgf", "policy.json"),
+    JSON.stringify({
+      version: "1.0",
+      workspace_root: ".",
+      offline_only: true,
+      token_budget_default: 2000,
+      sensitive_paths: [".env"],
+      risk_rules: [
+        { profile: "HIGH_RISK", patterns: ["**/auth/**"] },
+        { profile: "STANDARD", patterns: ["**/*"] },
+      ],
+      allowed_verify_commands: {},
+      required_checks_by_profile: {
+        READ_ONLY: [],
+        LOW_RISK: [],
+        STANDARD: [],
+        HIGH_RISK: [],
+        CRITICAL: [],
+      },
+    }),
+    "utf8",
+  );
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliEntry, "serve"],
+    env: { ...process.env, UCGF_WORKSPACE: tmp },
+  });
+  const client = new Client({ name: "ucgf-post003c", version: "1.0.0" });
+  const parse = (res: Awaited<ReturnType<typeof client.callTool>>) =>
+    JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as {
+      status: string;
+      error_code: string | null;
+      data?: { last_verified_state_currently_valid?: boolean };
+    };
+
+  try {
+    await client.connect(transport);
+
+    // Baseline: READY under the policy revision loaded at server start.
+    const baseline = parse(
+      await client.callTool({
+        name: "ucgf_verify_gate",
+        arguments: { risk_profile: "READ_ONLY" },
+      }),
+    );
+    assert.equal(baseline.status, "ok");
+
+    // Change policy while the server is still running.
+    const policyPath = path.join(tmp, ".ucgf", "policy.json");
+    const policy = JSON.parse(fs.readFileSync(policyPath, "utf8")) as Record<string, unknown>;
+    policy.token_budget_default = 3000;
+    fs.writeFileSync(policyPath, JSON.stringify(policy, null, 2) + "\n", "utf8");
+
+    // verify_gate must FAIL CLOSED — never READY under the stale in-memory policy.
+    const drifted = parse(
+      await client.callTool({
+        name: "ucgf_verify_gate",
+        arguments: { risk_profile: "READ_ONLY" },
+      }),
+    );
+    assert.equal(drifted.status, "blocked");
+    assert.equal(drifted.error_code, "POLICY_CHANGED_REQUIRES_RESTART");
+
+    // safe_write on a HIGH_RISK file must fail closed too.
+    const driftedWrite = parse(
+      await client.callTool({
+        name: "ucgf_safe_write",
+        arguments: {
+          path: "src/auth/login.ts",
+          content: "export const a = 1;\n",
+          create_only: true,
+        },
+      }),
+    );
+    assert.equal(driftedWrite.status, "blocked");
+    assert.equal(driftedWrite.error_code, "POLICY_CHANGED_REQUIRES_RESTART");
+
+    // impact_check must refuse to classify under a drifted policy revision.
+    const driftedImpact = parse(
+      await client.callTool({
+        name: "ucgf_impact_check",
+        arguments: { targets: ["src/auth/login.ts"] },
+      }),
+    );
+    assert.equal(driftedImpact.status, "blocked");
+    assert.equal(driftedImpact.error_code, "POLICY_CHANGED_REQUIRES_RESTART");
+
+    // No READY evidence was recorded under the drifted revision: the last verified
+    // state still points at the baseline digest, which no longer matches.
+    const brief = await client.callTool({ name: "ucgf_context_brief", arguments: {} });
+    const envelope = JSON.parse((brief.content as Array<{ text: string }>)[0]!.text) as {
+      data: { last_verified_state_currently_valid: boolean };
+    };
+    assert.equal(envelope.data.last_verified_state_currently_valid, false);
+  } finally {
+    await client.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -12,7 +12,7 @@ import {
   VerifyGateInputSchema,
 } from "../contracts/tools.js";
 import { CodeGraphAdapter } from "../adapters/codegraph-adapter.js";
-import { getDiffSha256, getGitSha, getProjectId, redactSecrets } from "../adapters/git-utils.js";
+import { getDiffSha256, getGitSha, getPolicySha256, getProjectId, redactSecrets } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { MyPiAdapter } from "../adapters/my-pi-adapter.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
@@ -28,6 +28,25 @@ function toTextResult(payload: unknown) {
   };
 }
 
+/**
+ * POST-003-C fail-closed guard: every authorization/verification decision in this
+ * MCP process must run against the SAME policy revision whose content hash is
+ * bound into the evidence digest (getDiffSha256 reads policy.json from disk).
+ * If the policy file changed after server start, refuse instead of mixing a
+ * stale in-memory policy with fresh disk-based evidence.
+ */
+function assertPolicyFresh(workspaceRoot: string, loadedPolicySha: string): void {
+  const current = getPolicySha256(workspaceRoot);
+  if (current !== loadedPolicySha) {
+    throw Object.assign(
+      new Error(
+        `Policy changed on disk since server start (loaded ${loadedPolicySha}, current ${current}). Restart the MCP server to reload the policy (fail-closed).`,
+      ),
+      { code: "POLICY_CHANGED_REQUIRES_RESTART" },
+    );
+  }
+}
+
 export function createUcgfServer(workspaceRootInput?: string): {
   server: McpServer;
   memory: MemoryStore;
@@ -36,6 +55,9 @@ export function createUcgfServer(workspaceRootInput?: string): {
     workspaceRootInput ?? process.env.UCGF_WORKSPACE ?? process.cwd(),
   );
   const policy = loadPolicy(workspaceRoot);
+  // Pin the policy revision this server instance runs under so evidence, risk
+  // classification and write gates all use the same policy content hash.
+  const policyShaAtStartup = getPolicySha256(workspaceRoot);
   const projectId = getProjectId(workspaceRoot);
   const runId = `run_${randomUUID()}`;
   const agentId = process.env.UCGF_AGENT_ID ?? "mcp-client";
@@ -129,6 +151,37 @@ export function createUcgfServer(workspaceRootInput?: string): {
     ImpactCheckInputSchema.shape,
     async (args) => {
       const gitSha = getGitSha(workspaceRoot);
+      try {
+        assertPolicyFresh(workspaceRoot, policyShaAtStartup);
+      } catch (err) {
+        const e = err as { code?: string; message?: string };
+        memory.recordEvent({
+          run_id: runId,
+          agent_id: agentId,
+          project_id: projectId,
+          git_sha: gitSha ?? "NO_GIT",
+          tool_name: "ucgf_impact_check",
+          files: args.targets,
+          error_sig: e.code ?? "POLICY_DRIFT",
+          outcome: "blocked",
+        });
+        audit.log({
+          action: "ucgf_impact_check",
+          project_id: projectId,
+          git_sha: gitSha,
+          status: "blocked",
+          summary: `${args.targets.join(",")}: ${e.code ?? "POLICY_DRIFT"}`,
+        });
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "blocked",
+            error_code: e.code ?? "POLICY_DRIFT",
+            data: { message: e.message ?? String(err) },
+          }),
+        );
+      }
       const impact = codeGraph.analyzeImpact({
         targets: args.targets,
         depth: args.depth,
@@ -178,6 +231,10 @@ export function createUcgfServer(workspaceRootInput?: string): {
     async (args) => {
       const gitSha = getGitSha(workspaceRoot);
       try {
+        // POST-003-C: fail closed if the policy changed since server start — the
+        // write gate, scope guard and risk classification must match the policy
+        // revision whose hash is bound into the evidence digest.
+        assertPolicyFresh(workspaceRoot, policyShaAtStartup);
         // Compute canonical path & risk profile BEFORE mutating the filesystem
         const { relPath } = scopeGuard.assertSafePath(args.path);
         const riskProfile = classifyFiles([relPath], policy);
@@ -284,6 +341,37 @@ export function createUcgfServer(workspaceRootInput?: string): {
     VerifyGateInputSchema.shape,
     async (args) => {
       const gitSha = getGitSha(workspaceRoot);
+      try {
+        assertPolicyFresh(workspaceRoot, policyShaAtStartup);
+      } catch (err) {
+        const e = err as { code?: string; message?: string };
+        memory.recordEvent({
+          run_id: runId,
+          agent_id: agentId,
+          project_id: projectId,
+          task_id: args.task_id,
+          git_sha: gitSha ?? "NO_GIT",
+          tool_name: "ucgf_verify_gate",
+          error_sig: e.code ?? "POLICY_DRIFT",
+          outcome: "blocked",
+        });
+        audit.log({
+          action: "ucgf_verify_gate",
+          project_id: projectId,
+          git_sha: gitSha,
+          status: "blocked",
+          summary: `policy drift: ${e.code ?? "POLICY_DRIFT"}`,
+        });
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "blocked",
+            error_code: e.code ?? "POLICY_DRIFT",
+            data: { message: e.message ?? String(err) },
+          }),
+        );
+      }
       const res = runVerifyGate({
         workspaceRoot,
         policy,
