@@ -1,0 +1,393 @@
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { createEnvelope } from "../contracts/envelope.js";
+import {
+  ContextBriefInputSchema,
+  ImpactCheckInputSchema,
+  MemoryRecallInputSchema,
+  MemoryRecordInputSchema,
+  SafeWriteInputSchema,
+  VerifyGateInputSchema,
+} from "../contracts/tools.js";
+import { CodeGraphAdapter } from "../adapters/codegraph-adapter.js";
+import { getGitSha, getProjectId } from "../adapters/git-utils.js";
+import { KnownsAdapter } from "../adapters/knowns-adapter.js";
+import { MyPiAdapter } from "../adapters/my-pi-adapter.js";
+import { AuditLogger } from "../kernel/audit-logger.js";
+import { loadPolicy } from "../kernel/policy-loader.js";
+import { classifyFiles } from "../kernel/risk-classifier.js";
+import { ScopeGuard } from "../kernel/scope-guard.js";
+import { MemoryStore } from "../memory/memory-store.js";
+import { runVerifyGate } from "../verifier/verify-gate.js";
+
+function toTextResult(payload: unknown) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+export function createUcgfServer(workspaceRootInput?: string): {
+  server: McpServer;
+  memory: MemoryStore;
+} {
+  const workspaceRoot = path.resolve(
+    workspaceRootInput ?? process.env.UCGF_WORKSPACE ?? process.cwd(),
+  );
+  const policy = loadPolicy(workspaceRoot);
+  const projectId = getProjectId(workspaceRoot);
+  const runId = `run_${randomUUID()}`;
+  const agentId = process.env.UCGF_AGENT_ID ?? "mcp-client";
+
+  const scopeGuard = new ScopeGuard(workspaceRoot, policy.sensitive_paths);
+  const audit = new AuditLogger(workspaceRoot);
+  const memory = new MemoryStore(path.join(workspaceRoot, ".ucgf", "ucgf.db"));
+  const myPi = new MyPiAdapter(scopeGuard);
+  const codeGraph = new CodeGraphAdapter(workspaceRoot);
+  const knowns = new KnownsAdapter(workspaceRoot);
+
+  const server = new McpServer({
+    name: "ucgf",
+    version: "1.0.0",
+  });
+
+  // Tool 1: ucgf_context_brief
+  server.tool(
+    "ucgf_context_brief",
+    "Return token-budgeted project context: active decisions, matching failure signatures, entity_keys, and last verified state.",
+    ContextBriefInputSchema.shape,
+    async (args) => {
+      const gitSha = getGitSha(workspaceRoot);
+      const budget = args.budget_tokens ?? policy.token_budget_default;
+      const pack = memory.buildContextPack({
+        project_id: projectId,
+        query: args.query,
+        target_files: args.target_files,
+        budget_tokens: budget,
+      });
+      const lastState = memory.recallLastVerifiedState(projectId, args.task_id);
+      const tasks = knowns.isAvailable() ? knowns.listItems("task") : [];
+      const activeTask = args.task_id
+        ? tasks.find((t) => t.id === args.task_id) ?? null
+        : null;
+
+      memory.recordEvent({
+        run_id: runId,
+        agent_id: agentId,
+        project_id: projectId,
+        task_id: args.task_id,
+        git_sha: gitSha ?? "NO_GIT",
+        tool_name: "ucgf_context_brief",
+        files: args.target_files,
+        outcome: "ok",
+      });
+
+      return toTextResult(
+        createEnvelope({
+          project_id: projectId,
+          git_sha: gitSha,
+          status: knowns.isAvailable() ? "ok" : "degraded",
+          sources: knowns.isAvailable() ? ["sqlite:memories", "knowns:tasks"] : ["sqlite:memories"],
+          data: {
+            task: activeTask,
+            active_decisions: pack.active_decisions,
+            matching_failures: pack.matching_failures,
+            entity_keys: pack.entity_keys,
+            last_verified_state: lastState,
+            token_estimate: pack.token_estimate,
+          },
+        }),
+      );
+    },
+  );
+
+  // Tool 2: ucgf_impact_check
+  server.tool(
+    "ucgf_impact_check",
+    "Analyze dependency graph impact and risk profile for target files before editing.",
+    ImpactCheckInputSchema.shape,
+    async (args) => {
+      const gitSha = getGitSha(workspaceRoot);
+      const impact = codeGraph.analyzeImpact({
+        targets: args.targets,
+        depth: args.depth,
+        currentGitSha: gitSha,
+      });
+      const allFiles = [...args.targets, ...impact.direct_dependents];
+      const riskProfile = classifyFiles(allFiles, policy);
+
+      memory.recordEvent({
+        run_id: runId,
+        agent_id: agentId,
+        project_id: projectId,
+        git_sha: gitSha ?? "NO_GIT",
+        tool_name: "ucgf_impact_check",
+        files: args.targets,
+        outcome: "ok",
+      });
+
+      return toTextResult(
+        createEnvelope({
+          project_id: projectId,
+          git_sha: gitSha,
+          status: "ok",
+          freshness: { index_sha: impact.index_sha, stale: impact.stale },
+          sources: ["codegraph:local-index"],
+          data: {
+            risk_profile: riskProfile,
+            direct_dependents: impact.direct_dependents,
+            transitive_dependents: impact.transitive_dependents,
+            affected_tests: impact.affected_tests,
+          },
+        }),
+      );
+    },
+  );
+
+  // Tool 3: ucgf_safe_write
+  server.tool(
+    "ucgf_safe_write",
+    "Perform an atomic, SHA-256 guarded file write inside the authorized workspace root.",
+    SafeWriteInputSchema.shape,
+    async (args) => {
+      const gitSha = getGitSha(workspaceRoot);
+      try {
+        const res = myPi.safeWrite({
+          path: args.path,
+          content: args.content,
+          expected_sha256: args.expected_sha256,
+          create_only: args.create_only,
+        });
+        const riskProfile = classifyFiles([res.written_path], policy);
+        audit.log({
+          action: "ucgf_safe_write",
+          project_id: projectId,
+          git_sha: gitSha,
+          status: "ok",
+          summary: `${res.written_path} (${res.bytes_written} bytes, ${riskProfile})`,
+        });
+        memory.recordEvent({
+          run_id: runId,
+          agent_id: agentId,
+          project_id: projectId,
+          task_id: args.task_id,
+          git_sha: gitSha ?? "NO_GIT",
+          tool_name: "ucgf_safe_write",
+          files: [res.written_path],
+          outcome: "ok",
+        });
+
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "ok",
+            sources: ["my-pi:guarded-write"],
+            data: { ...res, risk_profile: riskProfile },
+          }),
+        );
+      } catch (err: unknown) {
+        const e = err as { code?: string; message?: string };
+        audit.log({
+          action: "ucgf_safe_write",
+          project_id: projectId,
+          git_sha: gitSha,
+          status: "blocked",
+          summary: `${args.path}: ${e.code ?? "WRITE_BLOCKED"}`,
+        });
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "blocked",
+            error_code: e.code ?? "WRITE_BLOCKED",
+            data: { message: e.message ?? String(err) },
+          }),
+        );
+      }
+    },
+  );
+
+  // Tool 4: ucgf_verify_gate
+  server.tool(
+    "ucgf_verify_gate",
+    "Run policy-allowed verification checks and produce a diff-bound READY/BLOCKED/INCOMPLETE/ESCALATE verdict.",
+    VerifyGateInputSchema.shape,
+    async (args) => {
+      const gitSha = getGitSha(workspaceRoot);
+      const res = runVerifyGate({
+        workspaceRoot,
+        policy,
+        requestedProfile: args.risk_profile,
+        requestedChecks: args.checks,
+      });
+
+      const outcome =
+        res.verdict === "READY"
+          ? "ok"
+          : res.verdict === "BLOCKED"
+            ? "blocked"
+            : "incomplete";
+
+      memory.recordEvent({
+        run_id: runId,
+        agent_id: agentId,
+        project_id: projectId,
+        task_id: args.task_id,
+        git_sha: gitSha ?? "NO_GIT",
+        tool_name: "ucgf_verify_gate",
+        diff_sha256: res.diff_sha256_after,
+        outcome,
+      });
+      audit.log({
+        action: "ucgf_verify_gate",
+        project_id: projectId,
+        git_sha: gitSha,
+        status: res.verdict,
+        summary: `${res.evidence_id} profile=${res.risk_profile}`,
+      });
+
+      return toTextResult(
+        createEnvelope({
+          project_id: projectId,
+          git_sha: gitSha,
+          status: res.verdict === "READY" ? "ok" : "blocked",
+          evidence_refs: [res.evidence_id],
+          sources: [res.evidence_path],
+          data: res,
+        }),
+      );
+    },
+  );
+
+  // Tool 5: ucgf_memory_recall
+  server.tool(
+    "ucgf_memory_recall",
+    "Recall decisions, conventions, lessons, or failure signatures using deterministic RRF (FTS5 + recency + file/error affinity) and optional as_of point-in-time query.",
+    MemoryRecallInputSchema.shape,
+    async (args) => {
+      const gitSha = getGitSha(workspaceRoot);
+      const items = memory.recallRRF({
+        project_id: projectId,
+        query: args.query,
+        scope: args.scope,
+        entity_key: args.entity_key,
+        file_path: args.file_path,
+        error_sig: args.error_sig,
+        as_of: args.as_of,
+        limit: args.limit,
+      });
+      return toTextResult(
+        createEnvelope({
+          project_id: projectId,
+          git_sha: gitSha,
+          status: "ok",
+          sources: ["sqlite:memories_fts"],
+          data: {
+            items,
+            ranking_method: "rrf_deterministic",
+          },
+        }),
+      );
+    },
+  );
+
+  // Tool 6: ucgf_memory_record
+  server.tool(
+    "ucgf_memory_record",
+    "Add, update, invalidate, or delete deterministic memories with hash deduplication, history tracking, and entity_key supersession.",
+    MemoryRecordInputSchema.shape,
+    async (args) => {
+      const gitSha = getGitSha(workspaceRoot) ?? "NO_GIT";
+      if (args.action === "add") {
+        if (!args.content) {
+          return toTextResult(
+            createEnvelope({
+              project_id: projectId,
+              git_sha: gitSha,
+              status: "error",
+              error_code: "MISSING_CONTENT",
+              data: { message: "content is required for action=add" },
+            }),
+          );
+        }
+        const out = memory.addMemory({
+          project_id: projectId,
+          scope: args.scope,
+          kind: args.kind,
+          entity_key: args.entity_key,
+          content: args.content,
+          source_ref: args.source_ref,
+          git_sha: gitSha,
+          files: args.files,
+          error_sig: args.error_sig,
+          valid_at: args.valid_at,
+          reason: args.reason,
+        });
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "ok",
+            sources: ["sqlite:memories"],
+            data: { ...out, action_applied: "add" },
+          }),
+        );
+      }
+
+      if (!args.id) {
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "error",
+            error_code: "MISSING_ID",
+            data: { message: `id is required for action=${args.action}` },
+          }),
+        );
+      }
+
+      let ok = false;
+      if (args.action === "update" && args.content) {
+        ok = memory.updateMemory({
+          project_id: projectId,
+          id: args.id,
+          content: args.content,
+          reason: args.reason ?? "manual_update",
+        });
+      } else if (args.action === "invalidate") {
+        ok = memory.invalidateMemory(projectId, args.id, args.reason ?? "manual_invalidate");
+      } else if (args.action === "delete") {
+        ok = memory.deleteMemory(projectId, args.id);
+      }
+
+      return toTextResult(
+        createEnvelope({
+          project_id: projectId,
+          git_sha: gitSha,
+          status: ok ? "ok" : "error",
+          error_code: ok ? null : "MEMORY_NOT_FOUND",
+          data: { id: args.id, action_applied: args.action, ok },
+        }),
+      );
+    },
+  );
+
+  return { server, memory };
+}
+
+async function main() {
+  const { server } = createUcgfServer();
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+const isEntrypoint =
+  process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join("mcp", "server.js"));
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error("[ucgf-mcp] fatal:", err);
+    process.exit(1);
+  });
+}

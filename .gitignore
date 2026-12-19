@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.ucgf/ucgf.db
+.ucgf/ucgf.db-shm
+.ucgf/ucgf.db-wal
+.ucgf/audit/
+.ucgf/evidence/
+.ucgf/backups/
+*.tmp
+.env
+.env.*
