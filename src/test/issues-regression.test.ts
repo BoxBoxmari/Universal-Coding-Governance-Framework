@@ -1254,6 +1254,34 @@ test("review fix: CodeGraph honors .gitignore for a workspace nested inside a Gi
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
+  // A negative repository probe must not be cached: after `git init`, the
+  // parent .gitignore must immediately take effect on the next freshness scan.
+  const lateGitTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-codegraph-lategit-"));
+  try {
+    const pkg = path.join(lateGitTmp, "pkg");
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkg, "keep.ts"),
+      "export function lateKeptFn() { return 1; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(pkg, "ignored.ts"),
+      "export function lateIgnoredFn() { return 2; }\n",
+      "utf8",
+    );
+    const cg = new CodeGraphAdapter(pkg);
+    assert.equal(cg.findSymbolReferences("lateIgnoredFn", null).length, 1);
+    git(lateGitTmp, ["init"]);
+    git(lateGitTmp, ["config", "user.email", "test@example.com"]);
+    git(lateGitTmp, ["config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(lateGitTmp, ".gitignore"), "ignored.ts\n", "utf8");
+    assert.equal(cg.findSymbolReferences("lateIgnoredFn", null).length, 0);
+    assert.equal(cg.findSymbolReferences("lateKeptFn", null).length, 1);
+  } finally {
+    fs.rmSync(lateGitTmp, { recursive: true, force: true });
+  }
+
   // Gitlink submodule sources must be indexed, not dropped by the isFile() check.
   const subTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-codegraph-submodule-"));
   try {

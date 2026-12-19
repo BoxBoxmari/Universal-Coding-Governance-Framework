@@ -68,32 +68,17 @@ function walkSourceFiles(
   }
 }
 
-function isInsideGitWorkTree(
-  root: string,
-  probeCache?: Map<string, boolean>,
-): boolean {
-  // Fast path: a local `.git` entry (directory or worktree file) means Git
-  // discovery is unnecessary. Avoids a process spawn on every scan.
-  if (fs.existsSync(path.join(root, ".git"))) return true;
-  const cacheKey = path.resolve(root);
-  const cached = probeCache?.get(cacheKey);
-  if (cached !== undefined) return cached;
-  let result = false;
-  try {
-    const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
-      cwd: root,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 30_000,
-      maxBuffer: 1024 * 1024,
-      windowsHide: true,
-    });
-    result = out.trim() === "true";
-  } catch {
-    result = false;
+function isInsideGitWorkTree(root: string): boolean {
+  // Walk ancestors for a `.git` entry (directory or worktree file). This mirrors
+  // Git's repository discovery for workspace subdirectories without spawning a
+  // process on every freshness scan, and it stays fresh after `git init`.
+  let dir = path.resolve(root);
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".git"))) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
   }
-  probeCache?.set(cacheKey, result);
-  return result;
 }
 
 /**
@@ -103,12 +88,8 @@ function isInsideGitWorkTree(
  * recursed into so their sources stay indexed. Falls back to the directory walk
  * outside git (or if git is unavailable).
  */
-function listSourceFiles(
-  root: string,
-  prefix = "",
-  probeCache?: Map<string, boolean>,
-): string[] {
-  if (isInsideGitWorkTree(root, probeCache)) {
+function listSourceFiles(root: string, prefix = ""): string[] {
+  if (isInsideGitWorkTree(root)) {
     try {
       const out = execFileSync(
         "git",
@@ -141,7 +122,7 @@ function listSourceFiles(
         if (isGitlink) {
           // Gitlink submodule: git ls-files emits one entry; recurse if initialized.
           if (fs.existsSync(path.join(abs, ".git"))) {
-            for (const subFile of listSourceFiles(abs, `${rel}/`, probeCache)) {
+            for (const subFile of listSourceFiles(abs, `${rel}/`)) {
               files.add(subFile);
             }
           }
@@ -270,7 +251,6 @@ export class CodeGraphAdapter {
   private astEngine: "typescript-compiler-api" | "regex-fallback" = "regex-fallback";
   private files: string[] = [];
   private batchDepth = 0;
-  private gitProbeCache = new Map<string, boolean>();
 
   /**
    * issue #14: evaluate the freshness fingerprint ONCE per top-level request
@@ -308,7 +288,7 @@ export class CodeGraphAdapter {
   private ensureFreshIndex(currentGitSha: string | null): void {
     // Inside batch() the fingerprint was already evaluated for this request.
     if (this.batchDepth > 0) return;
-    const currentFiles = listSourceFiles(this.workspaceRoot, "", this.gitProbeCache);
+    const currentFiles = listSourceFiles(this.workspaceRoot);
     const currentFp = this.computeWorkingTreeFingerprint(currentFiles);
     if (
       this.files.length === 0 ||
@@ -328,7 +308,7 @@ export class CodeGraphAdapter {
     this.fileContents = new Map();
     this.astEngine = "regex-fallback";
 
-    this.files = listSourceFiles(this.workspaceRoot, "", this.gitProbeCache);
+    this.files = listSourceFiles(this.workspaceRoot);
     const fileSet = new Set(this.files);
 
     for (const rel of this.files) {
