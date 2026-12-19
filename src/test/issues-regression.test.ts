@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { DatabaseSync } from "node:sqlite";
 import { CodeGraphAdapter } from "../adapters/codegraph-adapter.js";
 import { getChangedFiles, getDiffSha256 } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
@@ -14,10 +16,11 @@ import type { PolicyConfig, RiskProfile } from "../contracts/types.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
 import { installHostHooks } from "../kernel/host-hooks.js";
 import { isRiskProfile, maxRisk } from "../kernel/risk-classifier.js";
-import { matchGlob } from "../kernel/scope-guard.js";
+import { matchGlob, matchGlobCaseInsensitive } from "../kernel/scope-guard.js";
 import { MemoryStore } from "../memory/memory-store.js";
 import { runDeterministicBenchmark as runDeterministicBenchmarkForTest } from "../ops/benchmark.js";
 import { assertSafeBundleTarget } from "../ops/release-tools.js";
+import { runUatAndAb } from "../ops/uat-ab.js";
 import { runVerifyGate } from "../verifier/verify-gate.js";
 
 const CLI_ENTRY = path.resolve("dist/cli/index.js");
@@ -298,11 +301,17 @@ test("issue #4: unknown risk profile fails closed in maxRisk, runVerifyGate and 
   }
 });
 
-test("issue #5: matchGlob is case-insensitive on every platform", () => {
-  assert.equal(matchGlob(".ENV", ".env"), true);
-  assert.equal(matchGlob("certs/Server.KEY", "**/*.key"), true);
-  assert.equal(matchGlob("SRC/Auth/Login.ts", "**/auth/**"), true);
-  assert.equal(matchGlob("README.md", ".env"), false);
+test("issue #5: matchGlob follows platform case semantics; sensitive matching stays case-insensitive", () => {
+  const caseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+  assert.equal(matchGlob("src/auth/login.ts", "**/auth/**"), true);
+  assert.equal(matchGlob("SRC/Auth/Login.ts", "**/auth/**"), caseInsensitiveFs);
+  assert.equal(matchGlob("README.MD", "**/*.md"), caseInsensitiveFs);
+  assert.equal(matchGlob("docs/x.ts", "docs/**"), true);
+  assert.equal(matchGlob("DOCS/x.ts", "docs/**"), caseInsensitiveFs);
+  // Sensitive-path matching must not be bypassable via `.ENV` on case-sensitive filesystems.
+  assert.equal(matchGlobCaseInsensitive(".ENV", ".env"), true);
+  assert.equal(matchGlobCaseInsensitive("certs/Server.KEY", "**/*.key"), true);
+  assert.equal(matchGlob(".ENV", ".env", { caseInsensitive: true }), true);
 });
 
 test("issue #6: audit chain detects tail truncation and serializes concurrent processes", async () => {
@@ -337,13 +346,58 @@ test("issue #6: audit chain detects tail truncation and serializes concurrent pr
     assert.equal(ok.count, 20);
     assert.equal(ok.checkpoint_verified, true);
 
-    // Tail truncation: removing the last entries must invalidate against checkpoint
     const logPath = path.join(tmp, ".ucgf", "audit", "audit.jsonl");
-    const lines = fs.readFileSync(logPath, "utf8").trim().split(/\r?\n/);
+    const headPath = path.join(tmp, ".ucgf", "audit", "audit-head.json");
+    const fullLog = fs.readFileSync(logPath, "utf8");
+
+    // Empty/truncated-to-zero log must be detected against the checkpoint (#11)
+    fs.writeFileSync(logPath, "", "utf8");
+    const emptied = audit.verifyChain();
+    assert.equal(emptied.valid, false);
+    assert.equal(emptied.reason, "checkpoint_mismatch_tail_truncated_or_rewritten");
+
+    // Tail truncation: removing the last entries must invalidate against checkpoint
+    const lines = fullLog.trim().split(/\r?\n/);
     fs.writeFileSync(logPath, lines.slice(0, 5).join("\n") + "\n", "utf8");
     const truncated = audit.verifyChain();
     assert.equal(truncated.valid, false);
     assert.equal(truncated.reason, "checkpoint_mismatch_tail_truncated_or_rewritten");
+
+    // Restore full log and corrupt the checkpoint: verifyChain rejects, and the
+    // next append rewrites the checkpoint atomically instead of silently failing.
+    fs.writeFileSync(logPath, fullLog, "utf8");
+    assert.equal(audit.verifyChain().valid, true);
+    fs.writeFileSync(headPath, "{ broken checkpoint", "utf8");
+    const corruptCheckpoint = audit.verifyChain();
+    assert.equal(corruptCheckpoint.valid, false);
+    assert.equal(corruptCheckpoint.reason, "checkpoint_corrupt");
+    audit.log({
+      action: "write",
+      project_id: "p1",
+      git_sha: "abc",
+      status: "ok",
+      summary: "recovered",
+    });
+    const recovered = audit.verifyChain();
+    assert.equal(recovered.valid, true);
+    assert.equal(recovered.count, 21);
+    assert.equal(recovered.checkpoint_verified, true);
+
+    // A stale lock owned by a dead PID is reclaimed (#10)
+    const lockPath = path.join(tmp, ".ucgf", "audit", "audit.lock");
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 2_147_483_000, token: "dead", created_at: new Date().toISOString() }),
+      "utf8",
+    );
+    audit.log({
+      action: "write",
+      project_id: "p1",
+      git_sha: "abc",
+      status: "ok",
+      summary: "after-dead-lock",
+    });
+    assert.equal(audit.verifyChain().valid, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -389,6 +443,8 @@ test("issue #7: hooks merge idempotently, abort on unparseable configs, guard by
       }
     };
     assert.equal(runGuard({ tool_input: { command: "git commit -n -m x" } }), 2);
+    assert.equal(runGuard({ tool_input: { command: "git commit '-n' -m x" } }), 2);
+    assert.equal(runGuard({ tool_input: { command: 'git commit "-n" -m x' } }), 2);
     assert.equal(runGuard({ tool_input: { command: "git config core.hooksPath /tmp/x" } }), 2);
     assert.equal(runGuard({ tool_input: { command: "git commit -m ok" } }), 0);
 
@@ -425,7 +481,80 @@ test("issue #7: hooks merge idempotently, abort on unparseable configs, guard by
   }
 });
 
-test("issue #8: bundle target refuses root/ancestor/home and non-bundle non-empty dirs", () => {
+test("review fixes: hooks preserve grouped handlers, validate shapes, read empty configs, preflight all hosts", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-hooks-review-"));
+  try {
+    const settingsPath = path.join(tmp, ".claude", "settings.json");
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              note: "keep-entry-setting",
+              hooks: [
+                { type: "command", command: "echo keep" },
+                { type: "command", command: 'node ".ucgf/hooks/pre-tool-guard.mjs"' },
+              ],
+            },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    installHostHooks(tmp, "claude");
+    installHostHooks(tmp, "claude");
+    const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+      hooks: {
+        PreToolUse: Array<{
+          note?: string;
+          matcher: string;
+          hooks: Array<{ command: string }>;
+        }>;
+      };
+    };
+    assert.equal(parsed.hooks.PreToolUse.length, 2);
+    assert.equal(parsed.hooks.PreToolUse[0]!.note, "keep-entry-setting");
+    assert.deepEqual(
+      parsed.hooks.PreToolUse[0]!.hooks.map((h) => h.command),
+      ["echo keep"],
+    );
+    assert.match(parsed.hooks.PreToolUse[1]!.hooks[0]!.command, /pre-tool-guard\.mjs/);
+
+    // Non-object hooks / non-array PreToolUse must be refused untouched.
+    fs.writeFileSync(settingsPath, JSON.stringify({ hooks: [] }), "utf8");
+    assert.throws(() => installHostHooks(tmp, "claude"), /non-object hooks/);
+    assert.equal(fs.readFileSync(settingsPath, "utf8"), JSON.stringify({ hooks: [] }));
+    fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { PreToolUse: {} } }), "utf8");
+    assert.throws(() => installHostHooks(tmp, "claude"), /non-array hooks\.PreToolUse/);
+
+    // Empty config files are treated as {} rather than unparseable.
+    fs.writeFileSync(settingsPath, "   \n", "utf8");
+    installHostHooks(tmp, "claude");
+    const afterEmpty = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+      hooks: { PreToolUse: unknown[] };
+    };
+    assert.equal(afterEmpty.hooks.PreToolUse.length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // With host=all, a bad second config aborts before writing the first or the script.
+  const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-hooks-preflight-"));
+  try {
+    fs.mkdirSync(path.join(tmp2, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(tmp2, ".codex", "hooks.json"), "{ broken", "utf8");
+    assert.throws(() => installHostHooks(tmp2, "all"), /unparseable config/);
+    assert.equal(fs.existsSync(path.join(tmp2, ".claude", "settings.json")), false);
+    assert.equal(fs.existsSync(path.join(tmp2, ".ucgf", "hooks", "pre-tool-guard.mjs")), false);
+  } finally {
+    fs.rmSync(tmp2, { recursive: true, force: true });
+  }
+});
+
+test("issue #8: bundle target refuses root/ancestor/home, dist/node_modules, and spoofed bundles", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-issue8-"));
   try {
     assert.throws(() => assertSafeBundleTarget(tmp, tmp), /workspace root or one of its ancestors/);
@@ -438,6 +567,14 @@ test("issue #8: bundle target refuses root/ancestor/home and non-bundle non-empt
       () => assertSafeBundleTarget(tmp, path.parse(tmp).root),
       /Refusing bundle output/,
     );
+    assert.throws(
+      () => assertSafeBundleTarget(tmp, path.join(tmp, "dist", "nested")),
+      /inside workspace dist\/ or node_modules\//,
+    );
+    assert.throws(
+      () => assertSafeBundleTarget(tmp, path.join(tmp, "node_modules", "nested")),
+      /inside workspace dist\/ or node_modules\//,
+    );
 
     const nonEmpty = path.join(tmp, "userdata");
     fs.mkdirSync(nonEmpty, { recursive: true });
@@ -448,16 +585,50 @@ test("issue #8: bundle target refuses root/ancestor/home and non-bundle non-empt
     fs.mkdirSync(empty);
     assert.equal(assertSafeBundleTarget(tmp, empty), path.resolve(empty));
 
-    const marked = path.join(tmp, "previous-bundle");
+    // A bare editable name is not enough to prove a directory is a disposable bundle.
+    const marked = path.join(tmp, "spoofed-bundle");
     fs.mkdirSync(marked);
     fs.writeFileSync(
       path.join(marked, "manifest.json"),
       JSON.stringify({ name: "ucgf-windows-offline" }),
       "utf8",
     );
-    assert.equal(assertSafeBundleTarget(tmp, marked), path.resolve(marked));
+    assert.throws(() => assertSafeBundleTarget(tmp, marked), /not a previous UCGF bundle/);
+
+    // A valid previous bundle with matching checksums is safe to replace.
+    const valid = path.join(tmp, "valid-bundle");
+    fs.mkdirSync(path.join(valid, "dist"), { recursive: true });
+    const fileContent = "console.log('bundle');\n";
+    fs.writeFileSync(path.join(valid, "dist", "index.js"), fileContent, "utf8");
+    const hash = createHash("sha256").update(fileContent).digest("hex");
+    fs.writeFileSync(
+      path.join(valid, "manifest.json"),
+      JSON.stringify({
+        name: "ucgf-windows-offline",
+        total_files: 1,
+        sha256: { "dist/index.js": hash },
+      }),
+      "utf8",
+    );
+    assert.equal(assertSafeBundleTarget(tmp, valid), path.resolve(valid));
+
+    fs.writeFileSync(path.join(valid, "dist", "extra.js"), "tampered", "utf8");
+    assert.throws(() => assertSafeBundleTarget(tmp, valid), /not a previous UCGF bundle/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // A directory named `..workspace` is a valid child, not a parent traversal.
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-issue8dotdot-"));
+  try {
+    const nestedWs = path.join(outer, "..workspace", "project");
+    fs.mkdirSync(nestedWs, { recursive: true });
+    assert.throws(
+      () => assertSafeBundleTarget(nestedWs, outer),
+      /workspace root or one of its ancestors/,
+    );
+  } finally {
+    fs.rmSync(outer, { recursive: true, force: true });
   }
 });
 
@@ -593,6 +764,7 @@ test("issue #11: repeated Ebbinghaus decay at the same timestamp does not compou
       max_hops: 1,
       hop_decay: 1,
     })[0]?.activation;
+    assert.ok(a1 !== undefined && a1 > 0);
     assert.equal(a2, a1);
   } finally {
     store.close();
@@ -648,14 +820,88 @@ test("issue #12: restore validates backup integrity, refuses stale WAL/SHM, back
     const parsed = JSON.parse(good.stdout) as {
       backup_integrity_checked: boolean;
       pre_restore_backup: string | null;
+      stale_wal_shm_removed: boolean;
     };
     assert.equal(parsed.backup_integrity_checked, true);
     assert.ok(parsed.pre_restore_backup && fs.existsSync(parsed.pre_restore_backup));
+    assert.equal(parsed.stale_wal_shm_removed, false);
 
     const check = new MemoryStore(dest);
     assert.equal(check.integrityCheck(), true);
     assert.equal(check.recallLastGateAttempt("p1")?.run_id, "r1");
     check.close();
+
+    // Restoring the live DB onto itself is refused before any deletion (#1).
+    const liveIntegrityOk = (): boolean => {
+      const temp = new MemoryStore(dest);
+      try {
+        return temp.integrityCheck();
+      } finally {
+        temp.close();
+      }
+    };
+    const selfRestore = spawnSync(process.execPath, [CLI_ENTRY, "restore", dest], {
+      cwd: tmp,
+      env: { ...process.env, UCGF_WORKSPACE: tmp },
+      encoding: "utf8",
+    });
+    assert.equal(selfRestore.status, 1);
+    assert.match(selfRestore.stderr, /same file/);
+    assert.equal(liveIntegrityOk(), true);
+
+    // Hardlink/symlink aliases are also rejected (#1).
+    const alias = path.join(tmp, "alias.db");
+    fs.linkSync(dest, alias);
+    const aliasRestore = spawnSync(process.execPath, [CLI_ENTRY, "restore", alias], {
+      cwd: tmp,
+      env: { ...process.env, UCGF_WORKSPACE: tmp },
+      encoding: "utf8",
+    });
+    assert.equal(aliasRestore.status, 1);
+    assert.match(aliasRestore.stderr, /same file/);
+    fs.rmSync(alias, { force: true });
+    assert.equal(liveIntegrityOk(), true);
+
+    // Forced stale sidecar removal reports true only when sidecars existed (#36).
+    fs.writeFileSync(`${dest}-wal`, "", "utf8");
+    fs.writeFileSync(`${dest}-shm`, "", "utf8");
+    const forced = spawnSync(process.execPath, [CLI_ENTRY, "restore", backup, "--force"], {
+      cwd: tmp,
+      env: { ...process.env, UCGF_WORKSPACE: tmp },
+      encoding: "utf8",
+    });
+    assert.equal(forced.status, 0, forced.stderr);
+    const forcedParsed = JSON.parse(forced.stdout) as {
+      pre_restore_backup: string | null;
+      stale_wal_shm_removed: boolean;
+    };
+    assert.equal(forcedParsed.stale_wal_shm_removed, true);
+    assert.ok(forcedParsed.pre_restore_backup && fs.existsSync(forcedParsed.pre_restore_backup));
+    assert.equal(fs.existsSync(`${dest}-wal`), false);
+    assert.equal(fs.existsSync(`${dest}-shm`), false);
+
+    // A corrupt live DB is still backed up before replacement (#24).
+    fs.rmSync(`${dest}-wal`, { force: true });
+    fs.rmSync(`${dest}-shm`, { force: true });
+    fs.writeFileSync(dest, "corrupt-live-db", "utf8");
+    const corruptLive = spawnSync(process.execPath, [CLI_ENTRY, "restore", backup], {
+      cwd: tmp,
+      env: { ...process.env, UCGF_WORKSPACE: tmp },
+      encoding: "utf8",
+    });
+    assert.equal(corruptLive.status, 0, corruptLive.stderr);
+    const corruptLiveParsed = JSON.parse(corruptLive.stdout) as {
+      pre_restore_backup: string | null;
+    };
+    assert.ok(
+      corruptLiveParsed.pre_restore_backup &&
+        fs.existsSync(corruptLiveParsed.pre_restore_backup),
+    );
+    assert.equal(
+      fs.readFileSync(corruptLiveParsed.pre_restore_backup!, "utf8"),
+      "corrupt-live-db",
+    );
+    assert.equal(MemoryStore.verifyDatabaseFile(dest).ok, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -753,11 +999,287 @@ test("issue #14: CodeGraph honors .gitignore and SQLite busy_timeout handles con
   }
 });
 
-test("issue #15: benchmark report omits fabricated baseline pass metrics", () => {
+test("issue #15: benchmark report omits fabricated baseline pass metrics and UAT A/B labels baseline NOT_MEASURED", async () => {
   const { report } = runDeterministicBenchmarkForTest();
   assert.equal(report.baseline_status, "NOT_MEASURED");
   assert.equal("baseline_pass_rate" in report, false);
   for (const task of report.tasks) {
     assert.equal("baseline_passed" in task, false);
+  }
+
+  const { report: uat } = await runUatAndAb();
+  assert.equal("baseline_pass" in uat.ab_testing, false);
+  assert.equal(uat.ab_testing.baseline_measured, false);
+  assert.equal(uat.ab_testing.results.length, 4);
+  for (const metric of uat.ab_testing.results) {
+    assert.equal(metric.variant_a_baseline.status, "NOT_MEASURED");
+  }
+});
+
+test("review fix: verify-gate reports BLOCKED when a real failure coexists with inconclusive checks", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-blocked-precedence-"));
+  try {
+    const policy = makePolicy({
+      allowed_verify_commands: {
+        fail: `"${process.execPath}" -e "process.exit(1)"`,
+        slow: `"${process.execPath}" -e "setTimeout(()=>{},2500)"`,
+      },
+      required_checks_by_profile: {
+        READ_ONLY: ["fail", "slow"],
+        LOW_RISK: ["fail", "slow"],
+        STANDARD: ["fail", "slow"],
+        HIGH_RISK: ["fail", "slow"],
+        CRITICAL: ["fail", "slow"],
+      },
+    });
+    writePolicy(tmp, policy);
+    const res = runVerifyGate({ workspaceRoot: tmp, policy, timeoutMs: 1200 });
+    assert.equal(res.verdict, "BLOCKED");
+    const statuses = res.results.map((r) => `${r.name}:${r.status}`).sort();
+    assert.deepEqual(statuses, ["fail:failed", "slow:timeout"]);
+  } finally {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true });
+        break;
+      } catch (err) {
+        if (attempt === 49) throw err;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+  }
+});
+
+test("review fixes: Knowns defaults only tasks to draft; configs handle OpenCode, Codex rerun, empty and preflight", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-knowns-review-"));
+  try {
+    const knowns = new KnownsAdapter(tmp);
+    for (const folder of ["decisions", "specs", "tasks"]) {
+      fs.mkdirSync(path.join(tmp, ".knowns", folder), { recursive: true });
+    }
+    fs.writeFileSync(
+      path.join(tmp, ".knowns", "decisions", "d.md"),
+      "---\nid: d\ntitle: D\n---\nbody\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(tmp, ".knowns", "specs", "s.md"),
+      "---\nid: s\ntitle: S\n---\nbody\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(tmp, ".knowns", "tasks", "t.md"),
+      "---\nid: t\ntitle: T\n---\nbody\n",
+      "utf8",
+    );
+    assert.equal(knowns.listItems("decision").find((i) => i.id === "d")?.status, "active");
+    assert.equal(knowns.listItems("spec").find((i) => i.id === "s")?.status, "active");
+    assert.equal(knowns.listItems("task").find((i) => i.id === "t")?.status, "draft");
+
+    const decOut = knowns.writeItem({ kind: "decision", id: "d2", title: "D2", body: "x" });
+    assert.match(fs.readFileSync(decOut.absPath, "utf8"), /^status: active$/m);
+    const specOut = knowns.writeItem({ kind: "spec", id: "s2", title: "S2", body: "x" });
+    assert.match(fs.readFileSync(specOut.absPath, "utf8"), /^status: active$/m);
+    const taskOut = knowns.writeItem({ kind: "task", id: "t2", title: "T2", body: "x" });
+    assert.match(fs.readFileSync(taskOut.absPath, "utf8"), /^status: draft$/m);
+
+    // OpenCode writes under mcp.servers, drops legacy mcp.ucgf, preserves others.
+    fs.writeFileSync(
+      path.join(tmp, "opencode.json"),
+      JSON.stringify(
+        {
+          mcp: {
+            knowns: { type: "local", command: ["knowns", "mcp"] },
+            ucgf: { type: "local", command: ["node", "legacy.js"], enabled: true },
+            servers: { browse: { type: "local", command: ["browse", "mcp"] } },
+          },
+          theme: "dark",
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    knowns.writeHostConfigs("opencode");
+    const opencode = JSON.parse(fs.readFileSync(path.join(tmp, "opencode.json"), "utf8")) as {
+      theme: string;
+      mcp: {
+        knowns?: unknown;
+        ucgf?: unknown;
+        servers: Record<
+          string,
+          {
+            type?: string;
+            command?: string[];
+            environment?: Record<string, string>;
+            enabled?: unknown;
+          }
+        >;
+      };
+    };
+    assert.equal(opencode.theme, "dark");
+    assert.ok(opencode.mcp.knowns);
+    assert.equal("ucgf" in opencode.mcp, false);
+    const entry = opencode.mcp.servers.ucgf!;
+    assert.equal(entry.type, "local");
+    assert.equal(entry.command?.[0], "node");
+    assert.match(entry.command?.[1] ?? "", /dist[\\/]mcp[\\/]server\.js$/);
+    assert.equal(entry.environment?.UCGF_WORKSPACE, path.resolve(tmp));
+    assert.equal("enabled" in entry, false);
+    assert.ok(opencode.mcp.servers.browse);
+
+    // Codex rerun refreshes an existing [mcp_servers.ucgf] block, keeps other servers.
+    fs.mkdirSync(path.join(tmp, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, ".codex", "config.toml"),
+      '[mcp_servers.ucgf]\ncommand = "old-node"\nargs = ["old.js"]\n\n[mcp_servers.other]\ncommand = "keep"\n',
+      "utf8",
+    );
+    knowns.writeHostConfigs("codex");
+    knowns.writeHostConfigs("codex");
+    const codex = fs.readFileSync(path.join(tmp, ".codex", "config.toml"), "utf8");
+    assert.equal((codex.match(/^\[mcp_servers\.ucgf\]$/gm) ?? []).length, 1);
+    assert.equal((codex.match(/^\[mcp_servers\.ucgf\.env\]$/gm) ?? []).length, 1);
+    assert.match(codex, /UCGF_WORKSPACE = /);
+    assert.match(codex, /\[mcp_servers\.other\]\ncommand = "keep"/);
+    assert.ok(!codex.includes("old-node"));
+
+    // Empty config files are treated as {}.
+    fs.writeFileSync(path.join(tmp, ".mcp.json"), "  \n", "utf8");
+    knowns.writeHostConfigs("claude");
+    const claude = JSON.parse(fs.readFileSync(path.join(tmp, ".mcp.json"), "utf8")) as {
+      mcpServers: { ucgf?: unknown };
+    };
+    assert.ok(claude.mcpServers.ucgf);
+
+    // host=all preflights every config before writing anything (#39).
+    const beforeMcp = fs.readFileSync(path.join(tmp, ".mcp.json"), "utf8");
+    const beforeOpencode = fs.readFileSync(path.join(tmp, "opencode.json"), "utf8");
+    const beforeCodex = fs.readFileSync(path.join(tmp, ".codex", "config.toml"), "utf8");
+    fs.mkdirSync(path.join(tmp, ".cursor"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, ".cursor", "mcp.json"), "{ broken", "utf8");
+    assert.throws(() => knowns.writeHostConfigs("all"), /unparseable config/);
+    assert.equal(fs.readFileSync(path.join(tmp, ".mcp.json"), "utf8"), beforeMcp);
+    assert.equal(fs.readFileSync(path.join(tmp, "opencode.json"), "utf8"), beforeOpencode);
+    assert.equal(fs.readFileSync(path.join(tmp, ".codex", "config.toml"), "utf8"), beforeCodex);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("review fixes: runtime artifact exact-match, tracked runtime diff exclusions, non-ASCII paths", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-gitutils-review-"));
+  try {
+    git(tmp, ["init"]);
+    git(tmp, ["config", "user.email", "test@example.com"]);
+    git(tmp, ["config", "user.name", "Test"]);
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, ".ucgf"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src", "café.ts"), "export const x = 1;\n", "utf8");
+    fs.writeFileSync(path.join(tmp, ".ucgf", "ucgf.db"), "v1", "utf8");
+    git(tmp, ["add", "src/café.ts", ".ucgf/ucgf.db"]);
+    git(tmp, ["commit", "-qm", "init"]);
+
+    // Prefix-like ordinary file must NOT be treated as a runtime artifact (#7)
+    fs.writeFileSync(path.join(tmp, ".ucgf", "ucgf.db-maintenance.sql"), "SELECT 1;\n", "utf8");
+    let changed = getChangedFiles(tmp);
+    assert.ok(changed.includes(".ucgf/ucgf.db-maintenance.sql"));
+    assert.equal(changed.includes(".ucgf/ucgf.db"), false);
+
+    // Tracked runtime file changes (unstaged and staged) must not change the digest (#30)
+    const before = getDiffSha256(tmp);
+    fs.writeFileSync(path.join(tmp, ".ucgf", "ucgf.db"), "v2", "utf8");
+    assert.equal(getDiffSha256(tmp), before);
+    git(tmp, ["add", ".ucgf/ucgf.db"]);
+    assert.equal(getDiffSha256(tmp), before);
+
+    // Non-ASCII path edit must invalidate the digest and round-trip via -z (#27)
+    fs.writeFileSync(path.join(tmp, "src", "café.ts"), "export const x = 2;\n", "utf8");
+    const afterUnicode = getDiffSha256(tmp);
+    assert.notEqual(afterUnicode, before);
+    changed = getChangedFiles(tmp);
+    assert.ok(changed.includes("src/café.ts"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("review fix: CodeGraph honors .gitignore for a workspace nested inside a Git repo and indexes submodules", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-codegraph-review-"));
+  try {
+    git(tmp, ["init"]);
+    git(tmp, ["config", "user.email", "test@example.com"]);
+    git(tmp, ["config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(tmp, ".gitignore"), "ignored.ts\n", "utf8");
+    const pkg = path.join(tmp, "pkg");
+    fs.mkdirSync(path.join(pkg, "src"), { recursive: true });
+    fs.writeFileSync(path.join(pkg, "src", "keep.ts"), "export function keptFn() { return 1; }\n", "utf8");
+    fs.writeFileSync(
+      path.join(pkg, "src", "café.ts"),
+      "export function cafeFn() { return 3; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(pkg, "ignored.ts"), "export function ignoredFn() { return 2; }\n", "utf8");
+    assert.equal(fs.existsSync(path.join(pkg, ".git")), false);
+    const cg = new CodeGraphAdapter(pkg);
+    assert.equal(cg.findSymbolReferences("keptFn", null).length, 1);
+    assert.equal(cg.findSymbolReferences("cafeFn", null).length, 1);
+    assert.equal(cg.findSymbolReferences("ignoredFn", null).length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Gitlink submodule sources must be indexed, not dropped by the isFile() check.
+  const subTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-codegraph-submodule-"));
+  try {
+    git(subTmp, ["init"]);
+    git(subTmp, ["config", "user.email", "test@example.com"]);
+    git(subTmp, ["config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(subTmp, "root.ts"), "export const rootFn = 1;\n", "utf8");
+    const sub = path.join(subTmp, "sub");
+    fs.mkdirSync(sub);
+    git(sub, ["init"]);
+    git(sub, ["config", "user.email", "test@example.com"]);
+    git(sub, ["config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(sub, "lib.ts"), "export function subFn() { return 2; }\n", "utf8");
+    git(sub, ["add", "."]);
+    git(sub, ["commit", "-qm", "sub"]);
+    const subSha = git(sub, ["rev-parse", "HEAD"]).trim();
+    git(subTmp, ["add", "root.ts"]);
+    git(subTmp, ["update-index", "--add", "--cacheinfo", `160000,${subSha},sub`]);
+    git(subTmp, ["commit", "-qm", "init"]);
+    const subCg = new CodeGraphAdapter(subTmp);
+    assert.equal(subCg.findSymbolReferences("rootFn", null).length, 1);
+    assert.equal(subCg.findSymbolReferences("subFn", null).length, 1);
+  } finally {
+    fs.rmSync(subTmp, { recursive: true, force: true });
+  }
+});
+
+test("review fix: MemoryStore migrates an old synapses schema without last_decayed_at", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-migration-review-"));
+  try {
+    const dbPath = path.join(tmp, "ucgf.db");
+    const store = new MemoryStore(dbPath);
+    store.close();
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("ALTER TABLE synapses DROP COLUMN last_decayed_at");
+    raw.close();
+
+    const migrated = new MemoryStore(dbPath);
+    migrated.close();
+
+    const verify = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const columns = verify.prepare("PRAGMA table_info(synapses)").all() as Array<{
+        name: string;
+      }>;
+      assert.ok(columns.some((c) => c.name === "last_decayed_at"));
+    } finally {
+      verify.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

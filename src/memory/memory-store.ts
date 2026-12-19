@@ -177,9 +177,30 @@ export class MemoryStore {
 
   /** Additive migrations for databases created by earlier versions. */
   private migrateSchema(): void {
-    const columns = this.db.prepare("PRAGMA table_info(synapses)").all() as Array<{ name: string }>;
-    if (!columns.some((c) => c.name === "last_decayed_at")) {
-      this.db.exec("ALTER TABLE synapses ADD COLUMN last_decayed_at TEXT");
+    // issue #14/#2: serialize the check-and-alter across processes. Two fresh
+    // processes opening an old DB must not both observe the column missing.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const columns = this.db.prepare("PRAGMA table_info(synapses)").all() as Array<{ name: string }>;
+      if (!columns.some((c) => c.name === "last_decayed_at")) {
+        try {
+          this.db.exec("ALTER TABLE synapses ADD COLUMN last_decayed_at TEXT");
+        } catch (err) {
+          // Defensive for older SQLite builds/lock modes: a concurrent migrator
+          // already added it, which satisfies this migration.
+          if (!(err instanceof Error) || !err.message.includes("duplicate column name")) {
+            throw err;
+          }
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // transaction may already be rolled back on fatal errors
+      }
+      throw err;
     }
   }
 
@@ -776,22 +797,22 @@ export class MemoryStore {
 
     // issue #11: decay is measured from the later of activation and the last
     // decay application, otherwise every repeated run compounds the same elapsed
-    // time again. The whole pass is one transaction.
-    const rows = this.db
-      .prepare(
-        "SELECT id, weight, last_activated_at, last_decayed_at FROM synapses WHERE project_id = ?",
-      )
-      .all(params.project_id) as Array<{
-      id: string;
-      weight: number;
-      last_activated_at: string;
-      last_decayed_at: string | null;
-    }>;
-
+    // time again. Acquire the write lock BEFORE reading so a concurrent
+    // linkSynapse reinforcement cannot be overwritten from a stale snapshot.
     let decayed = 0;
     let pruned = 0;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const rows = this.db
+        .prepare(
+          "SELECT id, weight, last_activated_at, last_decayed_at FROM synapses WHERE project_id = ?",
+        )
+        .all(params.project_id) as Array<{
+        id: string;
+        weight: number;
+        last_activated_at: string;
+        last_decayed_at: string | null;
+      }>;
       for (const r of rows) {
         const baseIso =
           r.last_decayed_at && Date.parse(r.last_decayed_at) > Date.parse(r.last_activated_at)

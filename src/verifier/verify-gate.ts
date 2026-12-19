@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { PolicyConfig, RiskProfile, Verdict } from "../contracts/types.js";
-import { getChangedFiles, getDiffSha256, getGitSha, getPolicySha256 } from "../adapters/git-utils.js";
+import { getChangedFilesResult, getDiffSha256, getGitSha, getPolicySha256 } from "../adapters/git-utils.js";
 import { classifyFiles, isRiskProfile, resolveRiskProfile } from "../kernel/risk-classifier.js";
 
 export interface CheckExecutionResult {
@@ -46,7 +46,9 @@ export function runVerifyGate(params: {
     params.expectedPolicySha !== undefined &&
     getPolicySha256(params.workspaceRoot) !== params.expectedPolicySha;
 
-  const changed = getChangedFiles(params.workspaceRoot);
+  const changedResult = getChangedFilesResult(params.workspaceRoot);
+  const statusKnown = changedResult.ok;
+  const changed = changedResult.files;
   const computedProfile = classifyFiles(changed, params.policy);
   // issue #4: an unknown requested profile must never bypass checks.
   const invalidRequested =
@@ -63,8 +65,9 @@ export function runVerifyGate(params: {
 
   // If the policy drifted before the gate ran, do not execute any checks under a
   // stale rule set (commands are trusted policy content); emit INCOMPLETE instead.
+  // Likewise if git status failed, the changed set is unknown: skip checks.
   const driftAtStart = policyDrifted();
-  const checksToRun = driftAtStart || invalidRequested ? [] : requestedChecks;
+  const checksToRun = driftAtStart || invalidRequested || !statusKnown ? [] : requestedChecks;
 
   const diffBefore = getDiffSha256(params.workspaceRoot);
   const results: CheckExecutionResult[] = [];
@@ -139,11 +142,17 @@ export function runVerifyGate(params: {
   } else if (diffBefore !== diffAfter) {
     missing.push("workspace_modified_during_verification");
     verdict = "INCOMPLETE";
+  } else if (!statusKnown) {
+    missing.push("changed_files_unknown_git_status_failed");
+    verdict = "INCOMPLETE";
+  } else if (
+    results.some((r) => r.status === "failed" || (r.status === undefined && r.exit_code !== 0))
+  ) {
+    // A real check failure outranks inconclusive runs (timeouts/overflow).
+    verdict = "BLOCKED";
   } else if (inconclusive.length > 0) {
     missing.push(...inconclusive);
     verdict = "INCOMPLETE";
-  } else if (results.some((r) => r.exit_code !== 0)) {
-    verdict = "BLOCKED";
   } else if (missing.length > 0) {
     verdict = "INCOMPLETE";
   } else if (effectiveProfile === "CRITICAL") {

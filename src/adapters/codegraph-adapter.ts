@@ -51,25 +51,48 @@ function normalizePosix(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
-function walkSourceFiles(root: string, dir: string, acc: string[]): void {
+function walkSourceFiles(
+  root: string,
+  dir: string,
+  acc: string[],
+  prefix = "",
+): void {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
       if (IGNORE_DIRS.has(entry.name)) continue;
-      walkSourceFiles(root, path.join(dir, entry.name), acc);
+      walkSourceFiles(root, path.join(dir, entry.name), acc, prefix);
     } else if (SOURCE_EXTENSIONS.has(path.extname(entry.name))) {
-      acc.push(normalizePosix(path.relative(root, path.join(dir, entry.name))));
+      acc.push(prefix + normalizePosix(path.relative(root, path.join(dir, entry.name))));
     }
   }
 }
 
+function isInsideGitWorkTree(root: string): boolean {
+  try {
+    const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 30_000,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    return out.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
 /**
- * issue #14: honor `.gitignore` when the workspace is a git repository by
- * asking git for tracked + untracked non-ignored files. Falls back to the
- * directory walk outside git (or if git is unavailable).
+ * issue #14: honor `.gitignore` when the workspace is inside a git work tree
+ * (including a nested package directory with no local `.git` entry) by asking
+ * git for tracked + untracked non-ignored files. Gitlink submodules are
+ * recursed into so their sources stay indexed. Falls back to the directory walk
+ * outside git (or if git is unavailable).
  */
-function listSourceFiles(root: string): string[] {
-  if (fs.existsSync(path.join(root, ".git"))) {
+function listSourceFiles(root: string, prefix = ""): string[] {
+  if (isInsideGitWorkTree(root)) {
     try {
       const out = execFileSync(
         "git",
@@ -86,21 +109,34 @@ function listSourceFiles(root: string): string[] {
       for (const raw of out.split("\0")) {
         if (!raw) continue;
         const rel = normalizePosix(raw);
-        if (!SOURCE_EXTENSIONS.has(path.extname(rel))) continue;
         if (rel.split("/").some((seg) => IGNORE_DIRS.has(seg))) continue;
+        const abs = path.join(root, rel);
+        let stat: fs.Stats;
         try {
-          if (fs.statSync(path.join(root, rel)).isFile()) files.add(rel);
+          stat = fs.statSync(abs);
         } catch {
           // tracked but deleted on disk: not part of the current index
+          continue;
         }
+        if (stat.isDirectory()) {
+          // Gitlink submodule: git ls-files emits one entry; recurse if initialized.
+          if (fs.existsSync(path.join(abs, ".git"))) {
+            for (const subFile of listSourceFiles(abs, `${rel}/`)) {
+              files.add(subFile);
+            }
+          }
+          continue;
+        }
+        if (!stat.isFile() || !SOURCE_EXTENSIONS.has(path.extname(rel))) continue;
+        files.add(rel);
       }
-      return [...files].sort();
+      return [...files].sort().map((f) => prefix + f);
     } catch {
       // fall back to filesystem walk
     }
   }
   const acc: string[] = [];
-  walkSourceFiles(root, root, acc);
+  walkSourceFiles(root, root, acc, prefix);
   return acc.sort();
 }
 

@@ -163,7 +163,7 @@ npm run sbom    # Generates .ucgf/release/sbom.cdx.json & license-audit.json
 npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.ps1 + manifest.json
 ```
 
-- **Audited dependencies (`npm run sbom`):** `98` packages (`95` runtime, `3` dev) — **0 copyleft**, **0 unknown licenses** (`MIT: 87`, `ISC: 7`, `BSD-3-Clause: 2`, `BSD-2-Clause: 1`, `Apache-2.0: 1`).
+- **Audited dependencies (`npm run sbom`):** `98` packages (`96` runtime, `2` dev) — **0 copyleft**, **0 unknown licenses** (`MIT: 87`, `ISC: 7`, `BSD-3-Clause: 2`, `BSD-2-Clause: 1`, `Apache-2.0: 1`).
 - **Offline bundle (`npm run bundle`):** `3,756` files packaged with SHA-256 checksums in `manifest.json` and a PowerShell installer (`install-ucgf.ps1`) enforcing `Node.js >= 24.0.0`.
 
 ---
@@ -184,7 +184,7 @@ npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.p
 
 ## CI/CD Pipeline
 
-[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs `verify-and-package` on `windows-latest` and `verify-cross-platform` on `ubuntu-latest` and `macos-latest` (Node.js 24) for every push and PR to `main`/`master`:
+[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs `verify-and-package` on `windows-latest` and `verify-cross-platform` on `ubuntu-latest` and `macos-latest` (Node.js 24) for every push to `main`/`master` and every pull request:
 `npm ci` → `typecheck` → `build` → `test` → `test:offline` → `stress` → `uat` → `security:redteam` → `benchmark` → `sbom` → `bundle` (Windows only) → `verify --profile STANDARD` → upload release & audit artifacts.
 
 ---

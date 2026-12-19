@@ -103,11 +103,13 @@ export function createUcgfServer(workspaceRootInput?: string): {
       );
       const recentEvents = memory.listEvents(projectId, { task_id: args.task_id, limit: 5 });
       const symbolOverview: Record<string, unknown> = {};
-      codeGraph.batch(gitSha, () => {
-        for (const f of args.target_files ?? []) {
-          symbolOverview[f] = codeGraph.getSymbols(f, gitSha);
-        }
-      });
+      if (args.target_files?.length) {
+        codeGraph.batch(gitSha, () => {
+          for (const f of args.target_files ?? []) {
+            symbolOverview[f] = codeGraph.getSymbols(f, gitSha);
+          }
+        });
+      }
       const tasks = knowns.isAvailable() ? knowns.listItems("task") : [];
       const activeTask = args.task_id
         ? tasks.find((t) => t.id === args.task_id) ?? null
@@ -271,7 +273,7 @@ export function createUcgfServer(workspaceRootInput?: string): {
               .some((t) => t.id === args.task_id && allowedTaskStatuses.has(t.status ?? ""));
 
           const normalizeTarget = (p: string) =>
-            p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
+            p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
           const impactCoversPath = (filesJson: string): boolean => {
             try {
               const parsed: unknown = JSON.parse(filesJson);

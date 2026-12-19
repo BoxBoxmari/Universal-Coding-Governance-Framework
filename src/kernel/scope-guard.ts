@@ -12,7 +12,18 @@ function normalizePosix(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
-export function matchGlob(relPath: string, pattern: string): boolean {
+export interface MatchGlobOptions {
+  /** Defaults to filesystem case semantics: insensitive on Windows and macOS. */
+  caseInsensitive?: boolean;
+}
+
+const CASE_INSENSITIVE_PLATFORM = process.platform === "win32" || process.platform === "darwin";
+
+export function matchGlob(
+  relPath: string,
+  pattern: string,
+  options: MatchGlobOptions = {},
+): boolean {
   const target = normalizePosix(relPath).replace(/^\.\//, "");
   const pat = normalizePosix(pattern).replace(/^\.\//, "");
   const escaped = pat
@@ -23,10 +34,15 @@ export function matchGlob(relPath: string, pattern: string): boolean {
     .replace(/\?/g, "[^/]")
     .replace(/\u0000/g, "(?:.*/)?")
     .replace(/\u0001/g, ".*");
-  // Always case-insensitive: macOS (APFS) and Windows resolve `.ENV` to `.env`,
-  // so a platform-dependent flag is a real bypass, not a cosmetic difference.
-  const regex = new RegExp(`^${escaped}$`, "i");
+  const caseInsensitive = options.caseInsensitive ?? CASE_INSENSITIVE_PLATFORM;
+  // Risk rules follow filesystem semantics, while sensitive-path checks must not
+  // be bypassable via `.ENV` on a case-sensitive Linux filesystem.
+  const regex = new RegExp(`^${escaped}$`, caseInsensitive ? "i" : "");
   return regex.test(target);
+}
+
+export function matchGlobCaseInsensitive(relPath: string, pattern: string): boolean {
+  return matchGlob(relPath, pattern, { caseInsensitive: true });
 }
 
 export class ScopeGuard {
@@ -77,8 +93,8 @@ export class ScopeGuard {
     const relPosix = normalizePosix(rel);
     for (const pattern of this.sensitivePatterns) {
       if (
-        matchGlob(relPosix, pattern) ||
-        matchGlob(path.basename(relPosix), pattern)
+        matchGlobCaseInsensitive(relPosix, pattern) ||
+        matchGlobCaseInsensitive(path.basename(relPosix), pattern)
       ) {
         throw new ScopeViolationError(
           `Access to sensitive path blocked: ${relPosix}`,

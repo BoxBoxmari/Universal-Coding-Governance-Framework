@@ -62,8 +62,9 @@ export class KnownsAdapter {
         kind,
         title: fm.title ?? path.basename(file, ".md"),
         entity_key: fm.entity_key,
-        // A task without an explicit status must NOT look approved: default to `draft`.
-        status: fm.status ?? "draft",
+        // Tasks have an approval gate: missing status must NOT look approved.
+        // Decisions/specs have no approval gate and default to `active`.
+        status: fm.status ?? (kind === "task" ? "draft" : "active"),
         valid_at: fm.valid_at,
         body,
         path: path.relative(this.workspaceRoot, abs).replace(/\\/g, "/"),
@@ -130,7 +131,7 @@ export class KnownsAdapter {
       `id: ${safeId}`,
       `title: ${fmValue(params.title)}`,
       ...(params.entity_key ? [`entity_key: ${fmValue(params.entity_key)}`] : []),
-      `status: ${fmValue(params.status ?? "draft")}`,
+      `status: ${fmValue(params.status ?? (params.kind === "task" ? "draft" : "active"))}`,
       `valid_at: ${fmValue(params.valid_at ?? new Date().toISOString())}`,
       "---",
       "",
@@ -211,13 +212,16 @@ export class KnownsAdapter {
     const serverScript = path.resolve(INSTALLATION_ROOT, "dist/mcp/server.js");
     const serverArgs = [serverScript];
     const workspaceEnv = { UCGF_WORKSPACE: path.resolve(this.workspaceRoot) };
+    const pending: Array<{ relPath: string; target: string; content: string }> = [];
 
-    const written: string[] = [];
     const readExistingConfig = (target: string): Record<string, unknown> => {
       if (!fs.existsSync(target)) return {};
+      const raw = fs.readFileSync(target, "utf8");
+      // issue #7/#37: an existing empty file has nothing to preserve.
+      if (!raw.trim()) return {};
       let parsed: unknown;
       try {
-        parsed = JSON.parse(fs.readFileSync(target, "utf8"));
+        parsed = JSON.parse(raw);
       } catch (err) {
         // issue #7: never replace an unparseable config with {}.
         throw new Error(
@@ -229,56 +233,113 @@ export class KnownsAdapter {
       }
       return parsed as Record<string, unknown>;
     };
-    const writeJson = (relPath: string, key: string, makeEntry: () => unknown) => {
-      const target = path.join(this.workspaceRoot, relPath);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      const existing = readExistingConfig(target);
-      const servers = (existing[key] as Record<string, unknown> | undefined) ?? {};
-      servers["ucgf"] = makeEntry();
-      existing[key] = servers;
-      fs.writeFileSync(target, JSON.stringify(existing, null, 2) + "\n", "utf8");
-      written.push(relPath);
+    const requireObject = (
+      value: unknown,
+      label: string,
+      target: string,
+    ): Record<string, unknown> => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error(`Refusing to overwrite non-object ${label} in ${target}`);
+      }
+      return value as Record<string, unknown>;
     };
 
+    // Preflight every requested host config in memory. Nothing is written until
+    // all files have been read and validated, so a refusal leaves all untouched.
     if (host === "all" || host === "claude") {
-      writeJson(".mcp.json", "mcpServers", () => ({
+      const relPath = ".mcp.json";
+      const target = path.join(this.workspaceRoot, relPath);
+      const existing = readExistingConfig(target);
+      const servers =
+        existing.mcpServers === undefined
+          ? {}
+          : requireObject(existing.mcpServers, "mcpServers", target);
+      servers["ucgf"] = {
         command: "node",
         args: serverArgs,
         env: workspaceEnv,
-      }));
+      };
+      existing.mcpServers = servers;
+      pending.push({ relPath, target, content: JSON.stringify(existing, null, 2) + "\n" });
     }
     if (host === "all" || host === "cursor") {
-      writeJson(".cursor/mcp.json", "mcpServers", () => ({
+      const relPath = ".cursor/mcp.json";
+      const target = path.join(this.workspaceRoot, relPath);
+      const existing = readExistingConfig(target);
+      const servers =
+        existing.mcpServers === undefined
+          ? {}
+          : requireObject(existing.mcpServers, "mcpServers", target);
+      servers["ucgf"] = {
         command: "node",
         args: serverArgs,
         env: workspaceEnv,
-      }));
+      };
+      existing.mcpServers = servers;
+      pending.push({ relPath, target, content: JSON.stringify(existing, null, 2) + "\n" });
     }
     if (host === "all" || host === "opencode") {
-      // OpenCode local MCP servers use `command: string[]`, `type: "local"`,
-      // `enabled` and `environment` (not `args`/`env`).
-      writeJson("opencode.json", "mcp", () => ({
+      // Current OpenCode config (`mcp.servers`) uses `command: string[]`,
+      // `type: "local"` and `environment` (no legacy `enabled`/`args` fields).
+      const relPath = "opencode.json";
+      const target = path.join(this.workspaceRoot, relPath);
+      const existing = readExistingConfig(target);
+      const mcp =
+        existing.mcp === undefined ? {} : requireObject(existing.mcp, "mcp", target);
+      const servers =
+        mcp.servers === undefined ? {} : requireObject(mcp.servers, "mcp.servers", target);
+      servers["ucgf"] = {
         type: "local",
         command: ["node", serverScript],
-        enabled: true,
         environment: workspaceEnv,
-      }));
+      };
+      mcp.servers = servers;
+      // Migrate the legacy direct `mcp.ucgf` entry written by older UCGF versions.
+      delete mcp["ucgf"];
+      existing.mcp = mcp;
+      pending.push({
+        relPath,
+        target,
+        content: JSON.stringify(existing, null, 2) + "\n",
+      });
     }
     if (host === "all" || host === "codex") {
-      const target = path.join(this.workspaceRoot, ".codex", "config.toml");
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      const block = `\n[mcp_servers.ucgf]\ncommand = "node"\nargs = [${JSON.stringify(serverArgs[0])}]\n\n[mcp_servers.ucgf.env]\nUCGF_WORKSPACE = ${JSON.stringify(path.resolve(this.workspaceRoot))}\n`;
-      if (!fs.existsSync(target)) {
-        fs.writeFileSync(target, block.trimStart(), "utf8");
-      } else {
-        const current = fs.readFileSync(target, "utf8");
-        if (!current.includes("[mcp_servers.ucgf]")) {
-          fs.appendFileSync(target, block, "utf8");
+      const relPath = ".codex/config.toml";
+      const target = path.join(this.workspaceRoot, relPath);
+      const existingText = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
+      const blockLines = [
+        "[mcp_servers.ucgf]",
+        'command = "node"',
+        `args = [${JSON.stringify(serverScript)}]`,
+        "",
+        "[mcp_servers.ucgf.env]",
+        `UCGF_WORKSPACE = ${JSON.stringify(path.resolve(this.workspaceRoot))}`,
+      ];
+      // Replace an existing [mcp_servers.ucgf] section (and its sub-tables) so
+      // reruns refresh the command and environment without duplicating it.
+      const kept: string[] = [];
+      let skipping = false;
+      for (const line of existingText.split(/\r?\n/)) {
+        const headerMatch = line.trim().match(/^\[([^\]]+)\]\s*(?:#.*)?$/);
+        if (headerMatch) {
+          const table = headerMatch[1]!.trim();
+          skipping = table === "mcp_servers.ucgf" || table.startsWith("mcp_servers.ucgf.");
         }
+        if (!skipping) kept.push(line);
       }
-      written.push(".codex/config.toml");
+      while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") kept.pop();
+      const keptText = kept.join("\n");
+      const nextContent =
+        (keptText ? keptText + "\n\n" : "") + blockLines.join("\n") + "\n";
+      pending.push({ relPath, target, content: nextContent });
     }
 
+    const written: string[] = [];
+    for (const item of pending) {
+      fs.mkdirSync(path.dirname(item.target), { recursive: true });
+      fs.writeFileSync(item.target, item.content, "utf8");
+      written.push(item.relPath);
+    }
     return written;
   }
 }

@@ -380,6 +380,35 @@ switch (cmd) {
       console.error("[ucgf] backup file not found");
       process.exit(1);
     }
+    // issue #12: reject restoring a database onto itself, including symlink and
+    // hardlink aliases, before touching the live database.
+    const sameFile = (a: string, b: string): boolean => {
+      if (!fs.existsSync(a) || !fs.existsSync(b)) return false;
+      const normalize = (p: string): string => {
+        const resolved = path.resolve(p);
+        return process.platform === "win32" || process.platform === "darwin"
+          ? resolved.toLowerCase()
+          : resolved;
+      };
+      try {
+        if (normalize(fs.realpathSync(a)) === normalize(fs.realpathSync(b))) return true;
+      } catch {
+        // fall through to the inode comparison
+      }
+      try {
+        const sa = fs.statSync(a);
+        const sb = fs.statSync(b);
+        return sa.dev === sb.dev && sa.ino !== 0 && sa.ino === sb.ino;
+      } catch {
+        return false;
+      }
+    };
+    if (sameFile(srcAbs, dest)) {
+      console.error(
+        "[ucgf] refusing restore: source and destination are the same file (including symlink/hardlink aliases)",
+      );
+      process.exit(1);
+    }
     // issue #12: validate the backup BEFORE touching the live database.
     const srcCheck = MemoryStore.verifyDatabaseFile(srcAbs);
     if (!srcCheck.ok) {
@@ -394,37 +423,96 @@ switch (cmd) {
       );
       process.exit(1);
     }
+    // Sidecars are removed only after staging and backup succeeded. Capture
+    // whether stale files existed before any DB open/backup step can remove them.
+    const staleWalShmRemoved =
+      fs.existsSync(`${dest}-wal`) || fs.existsSync(`${dest}-shm`);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    // Preserve the current database before overwriting it.
-    let preRestoreBackup: string | null = null;
-    if (fs.existsSync(dest) && MemoryStore.verifyDatabaseFile(dest).ok) {
-      const backupDir = path.join(root, ".ucgf", "backups");
-      fs.mkdirSync(backupDir, { recursive: true });
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      preRestoreBackup = path.join(backupDir, `pre-restore-${stamp}.db`);
-      const current = new MemoryStore(dest);
-      try {
-        current.backupTo(preRestoreBackup);
-      } finally {
-        current.close();
+
+    // Stage the replacement next to the destination and verify it BEFORE
+    // touching the live DB, then atomically rename it into place.
+    const stagePath = path.join(
+      path.dirname(dest),
+      `.ucgf-restore-${process.pid}-${randomUUID()}.db`,
+    );
+    const cleanupStage = (): void => {
+      for (const p of [stagePath, `${stagePath}-wal`, `${stagePath}-shm`, `${stagePath}-journal`]) {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          // best-effort cleanup
+        }
       }
-    }
-    for (const p of [`${dest}-wal`, `${dest}-shm`, dest]) {
-      fs.rmSync(p, { force: true });
-    }
-    fs.copyFileSync(srcAbs, dest);
-    const restoredCheck = MemoryStore.verifyDatabaseFile(dest);
-    if (!restoredCheck.ok) {
-      console.error(`[ucgf] restore produced an invalid database: ${restoredCheck.detail}`);
+    };
+    let preRestoreBackup: string | null = null;
+    try {
+      fs.copyFileSync(srcAbs, stagePath);
+      const stagedCheck = MemoryStore.verifyDatabaseFile(stagePath);
+      if (!stagedCheck.ok) {
+        throw new Error(`staged restore failed integrity_check (${stagedCheck.detail})`);
+      }
+
+      // Always back up an existing destination, even if it fails verification;
+      // abort the restore if the backup cannot be produced.
+      if (fs.existsSync(dest)) {
+        const backupDir = path.join(root, ".ucgf", "backups");
+        fs.mkdirSync(backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        preRestoreBackup = path.join(backupDir, `pre-restore-${stamp}.db`);
+        try {
+          if (MemoryStore.verifyDatabaseFile(dest).ok) {
+            const current = new MemoryStore(dest);
+            try {
+              current.backupTo(preRestoreBackup);
+            } finally {
+              current.close();
+            }
+          } else {
+            fs.copyFileSync(dest, preRestoreBackup);
+          }
+        } catch (err) {
+          try {
+            fs.rmSync(preRestoreBackup, { force: true });
+          } catch {
+            // ignore cleanup failure
+          }
+          preRestoreBackup = null;
+          throw new Error(
+            `pre-restore backup failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      // Sidecars are removed only after staging and backup succeeded.
+      for (const p of [`${dest}-wal`, `${dest}-shm`]) {
+        fs.rmSync(p, { force: true });
+      }
+      fs.renameSync(stagePath, dest);
+      cleanupStage();
+
+      const restoredCheck = MemoryStore.verifyDatabaseFile(dest);
+      if (!restoredCheck.ok) {
+        throw new Error(
+          `restore produced an invalid database: ${restoredCheck.detail}` +
+            (preRestoreBackup ? ` (previous database backed up at ${preRestoreBackup})` : ""),
+        );
+      }
+      printJson({
+        status: "ok",
+        restored_to: dest,
+        backup_integrity_checked: true,
+        pre_restore_backup: preRestoreBackup,
+        stale_wal_shm_removed: staleWalShmRemoved,
+      });
+    } catch (err) {
+      cleanupStage();
+      const message = err instanceof Error ? err.message : String(err);
+      const backupNote = preRestoreBackup
+        ? ` (pre-restore backup: ${preRestoreBackup})`
+        : "";
+      console.error(`[ucgf] restore failed: ${message}${backupNote}`);
       process.exit(1);
     }
-    printJson({
-      status: "ok",
-      restored_to: dest,
-      backup_integrity_checked: true,
-      pre_restore_backup: preRestoreBackup,
-      stale_wal_shm_removed: true,
-    });
     break;
   }
   case "sbom": {
