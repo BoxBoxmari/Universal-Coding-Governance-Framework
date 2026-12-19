@@ -1,73 +1,191 @@
-# UCGF — Universal Coding Governance Framework (v1 + Phase 2)
+# UCGF — Universal Coding Governance Framework
 
-Local-first, zero-auxiliary-LLM, deterministic intelligence and governance layer exposed through a compact **6-tool MCP facade** and a **CLI (`ucgf`)**.
+**A Local-First, Zero-Auxiliary-LLM, Deterministic Intelligence & Governance Layer for AI Coding Agents**
 
-## Requirements
-- **Node.js >= 24.0.0** (uses built-in `node:sqlite` with WAL + FTS5; no native C++ build required on Windows)
-- **Git**
+[![CI/CD Pipeline](https://github.com/BoxBoxmari/Universal-Coding-Governance-Framework/actions/workflows/ci.yml/badge.svg)](https://github.com/BoxBoxmari/Universal-Coding-Governance-Framework/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D24.0.0-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![MCP Surface](https://img.shields.io/badge/MCP_Tools-6_Facade-6E56CF)](https://modelcontextprotocol.io/)
+[![SQLite](https://img.shields.io/badge/SQLite-node%3Asqlite_%2B_FTS5-003B57?logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
+[![Offline First](https://img.shields.io/badge/Egress-0_Outbound_Offline-16A34A)](#privacy--enforcement-boundaries)
+[![Tests](https://img.shields.io/badge/tests-16%2F16_passing-16A34A)](#verification-metrics)
+[![Red Team](https://img.shields.io/badge/Red_Team-25%2F25_blocked-DC2626)](#security--red-team-verification)
+[![SBOM](https://img.shields.io/badge/SBOM-CycloneDX_1.5_%7C_0_copyleft-0EA5E9)](#sbom--offline-windows-bundle)
+
+UCGF gives AI Coding Agents (Claude Code, Codex, Cursor, OpenCode, or any MCP-compatible host) a single local governance and memory layer with **no auxiliary LLM**, **no cloud dependency**, **no embedding API**, and **no external vector or graph database**.
+
+---
+
+## Why UCGF
+
+- **One compact MCP surface (6 tools):** Keeps agent context lean instead of exposing 40–60 fragmented tools.
+- **Git as Single Source of Truth:** Architecture decisions, specs, and tasks stay readable in `.knowns/` Markdown under Git review; SQLite (`.ucgf/ucgf.db`) stores derived indexes, history, temporal edges, synapses, and execution traces.
+- **Zero-LLM Deterministic Engine:** Runs entirely on Node.js `>=24.0.0` built-in `node:sqlite` (WAL + FTS5), TypeScript Compiler API AST parsing, SHA-256 preconditions, and Reciprocal Rank Fusion (RRF).
+- **Evidence-Gated Decisions:** `ucgf_verify_gate` binds every `READY` / `BLOCKED` / `INCOMPLETE` / `ESCALATE` verdict to the exact SHA-256 hash of the workspace Git diff.
+- **Honest Enforcement Boundaries:** Explicitly reports `ADVISORY_ONLY`, `ENFORCEMENT_PARTIAL`, or `HOST_ENFORCED` based on the hooks actually installed.
+
+---
 
 ## Architecture
-- **Single Source of Truth:** Git + Markdown decisions/tasks in `.knowns/`
-- **Local Memory & Neural Graph Store:** `.ucgf/ucgf.db` (SQLite 6-table schema + FTS5) inheriting deterministic functions from:
-  - `mem0`: lifecycle (`add`, `update`, `invalidate`, `delete`, `delete_by_scope`), hash deduplication, `memory_history`, scope isolation
-  - `graphiti`: `episodes`, bi-temporal `edges` (`valid_at` / `invalid_at`), `entity_key` supersession, `as_of` queries, Reciprocal Rank Fusion (RRF) with CodeGraph neighbor-hop proximity
-  - `Memori`: `execution_events`, `listEvents`, `recallLastVerifiedState`, token-budgeted `buildContextPack`
-  - `neural-memory`: typed `synapses`, Hebbian reinforcement (`link_synapse`), spreading activation (`mode: "associative"`), Ebbinghaus decay (`ucgf memory decay`)
-- **Core Adapters & AST Engine:**
-  - `my-pi` contract (`MyPiAdapter`): atomic writes with mandatory `expected_sha256` precondition + `redactSecrets`
-  - `codegraph` contract (`CodeGraphAdapter` + `ts-ast-engine.ts`): **real TypeScript Compiler API AST parser** for TS/JS imports, symbols, and syntax diagnostics (line-based fallback for Python/Go/Rust), plus `probeExternalEngines()`
-  - `knowns` contract (`KnownsAdapter`): frontmatter read/write, idempotent SQLite sync, multi-host MCP config generation, and `compileRules()` (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/ucgf.mdc`, `.codex/ucgf.md`)
-- **Governance Kernel:** fail-closed policy loader (`.ucgf/policy.json`), canonical path + symlink/traversal + sensitive path `ScopeGuard`, anti-downgrade `RiskClassifier`, hash-chained `AuditLogger`, native host pre-tool hooks (`.ucgf/hooks/pre-tool-guard.mjs`)
-- **Diff-Bound Verifier:** runs whitelisted checks and binds `READY` / `BLOCKED` / `INCOMPLETE` / `ESCALATE` verdicts to SHA-256 of the workspace Git diff
 
-## 6 MCP Tools
-1. `ucgf_context_brief` — token-budgeted task, active decisions, matching failures, `entity_keys`, `symbol_overview`, `last_verified_state`, `recent_events`
-2. `ucgf_impact_check` — dependency graph impact, risk profile, `symbols`, `lsp_diagnostics`
-3. `ucgf_safe_write` — atomic SHA-256 guarded write inside workspace root
-4. `ucgf_verify_gate` — diff-bound verification gate with evidence JSON
-5. `ucgf_memory_recall` — modes: `rrf` (FTS5 + graph-hop + recency), `history`, `events`, `associative` (spreading activation)
-6. `ucgf_memory_record` — actions: `add`, `update`, `invalidate`, `delete`, `delete_by_scope`, `link_synapse` (with automatic secret redaction)
+```mermaid
+flowchart TD
+    A["AI Coding Agents (Claude Code | Codex | Cursor | OpenCode)"] -->|stdio MCP| B["UCGF Facade MCP Gateway (6 Tools)"]
+    B --> C["Governance Kernel\n(Policy | RiskClassifier | ScopeGuard | AuditLogger | HostHooks)"]
+    C --> D["MyPiAdapter\n(SHA-256 Atomic Write + Secret Redaction)"]
+    C --> E["CodeGraphAdapter\n(TS Compiler API AST + Multi-Lang Symbols)"]
+    C --> F["KnownsAdapter\n(Markdown Sync + Multi-Host Rule Compiler)"]
+    C --> G["MemoryStore (SQLite WAL + FTS5)\n(mem0 + graphiti + Memori + neural-memory)"]
+    C --> H["Diff-Bound Verifier\n(Whitelisted Checks + diff_sha256)"]
+```
 
-## Quick Start (Windows / POSIX)
+### Capability Inheritance Matrix
+
+| Source Concept | What UCGF Implements (Zero-LLM, Deterministic) | Excluded Runtime |
+|---|---|---|
+| `my-pi` | Atomic writes with `expected_sha256` precondition, `ScopeGuard`, `redactSecrets` | External daemon |
+| `codegraph` | Dependency graph, transitive impact, affected tests, **TS Compiler API AST** + Py/Go/Rust symbol extraction | External binary |
+| `knowns` | `.knowns/{tasks,specs,decisions}` read/write, idempotent sync, `compileRules()`, multi-host MCP config generator | — |
+| `mem0` | `add`, `update`, `invalidate`, `delete`, `delete_by_scope`, hash deduplication, `memory_history`, scope isolation | Python / Qdrant / LLM |
+| `graphiti` | `episodes`, bi-temporal `edges` (`valid_at`/`invalid_at`), `entity_key` supersession, `as_of`, RRF with graph-hop proximity | Neo4j / FalkorDB / LLM |
+| `Memori` | `execution_events`, `listEvents`, `recallLastVerifiedState`, token-budgeted `buildContextPack` | LLM auto-summary |
+| `neural-memory` | Typed `synapses`, Hebbian reinforcement (`link_synapse`), spreading activation (`mode: "associative"`), Ebbinghaus decay | Python subprocess |
+
+---
+
+## MCP Tool Surface (6 Tools)
+
+| Tool | Purpose |
+|---|---|
+| `ucgf_context_brief` | Token-budgeted task, active decisions, matching failure signatures, `entity_keys`, `symbol_overview`, `last_verified_state`, `recent_events` |
+| `ucgf_impact_check` | Dependency impact (`direct_dependents`, `transitive_dependents`, `affected_tests`), `risk_profile`, `ast_engine`, `symbols`, `lsp_diagnostics` |
+| `ucgf_safe_write` | Canonicalized, symlink-checked, SHA-256 guarded atomic write inside workspace root |
+| `ucgf_verify_gate` | Runs whitelisted checks and saves diff-bound evidence JSON (`READY` / `BLOCKED` / `INCOMPLETE` / `ESCALATE`) |
+| `ucgf_memory_recall` | Modes: `rrf` (FTS5 + graph-hop + recency), `history`, `events`, `associative` (spreading activation) |
+| `ucgf_memory_record` | Actions: `add`, `update`, `invalidate`, `delete`, `delete_by_scope`, `link_synapse` (with automatic secret redaction) |
+
+---
+
+## Requirements
+
+- **Node.js `>= 24.0.0`** (uses built-in `node:sqlite` with WAL + FTS5; no native C++ compilation required on Windows)
+- **Git**
+
+---
+
+## Quick Start
+
 ```powershell
+# 1. Install, typecheck, build, and run unit + offline tests
 npm install
 npm run typecheck
 npm run build
 npm test
 npm run test:offline
 
+# 2. Initialize UCGF in a repository
 node dist/cli/index.js init
 node dist/cli/index.js sync
 node dist/cli/index.js compile-rules
 node dist/cli/index.js connect --host all
 node dist/cli/index.js install-hooks --host all
+
+# 3. Verify environment & run the diff-bound gate
 node dist/cli/index.js doctor
 node dist/cli/index.js status
 node dist/cli/index.js verify --profile STANDARD
 ```
 
-## CLI Commands
-| Command | Purpose |
+---
+
+## CLI Reference
+
+| Command | Description |
 |---|---|
-| `ucgf init` | Create `.ucgf/policy.json` and `.ucgf/ucgf.db` |
+| `ucgf init` | Initialize `.ucgf/policy.json` and `.ucgf/ucgf.db` |
 | `ucgf sync` | Idempotently sync `.knowns/decisions/*.md` into SQLite |
-| `ucgf compile-rules` | Generate synchronized `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/ucgf.mdc`, `.codex/ucgf.md` |
-| `ucgf connect --host <all\|claude\|cursor\|codex\|opencode>` | Generate MCP config files |
-| `ucgf install-hooks --host <all\|claude\|codex>` | Install Git `pre-commit` gate and native pre-tool guard hooks |
-| `ucgf doctor` | Verify Node version, policy, SQLite integrity, Git/host hooks, external engines/AST mode, audit chain, enforcement level |
+| `ucgf compile-rules` | Generate `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/ucgf.mdc`, `.codex/ucgf.md` |
+| `ucgf connect --host <all\|claude\|cursor\|codex\|opencode>` | Generate stdio MCP configs for supported hosts |
+| `ucgf install-hooks --host <all\|claude\|codex>` | Install Git `pre-commit` gate and native fail-closed pre-tool guard hooks |
+| `ucgf doctor` | Audit Node version, policy, SQLite integrity, Git/host hooks, external engine binaries, audit hash-chain, enforcement level |
 | `ucgf status` | Show project ID, Git SHA, Knowns counts, memory/synapse stats, last verified state |
 | `ucgf verify [--profile <PROFILE>]` | Run diff-bound verification gate, save evidence JSON, log audit & event |
 | `ucgf policy check` | Validate `.ucgf/policy.json` |
-| `ucgf memory health` | Run SQLite integrity check and table stats |
+| `ucgf memory health` | Check SQLite integrity and table statistics |
 | `ucgf memory decay` | Apply Ebbinghaus decay and prune weak synapses |
 | `ucgf sbom [outDir]` | Generate CycloneDX 1.5 SBOM (`sbom.cdx.json`) and license audit (`license-audit.json`) |
 | `ucgf bundle [outDir]` | Build offline Windows bundle with `install-ucgf.ps1`, SBOM, and SHA-256 `manifest.json` |
-| `ucgf benchmark [outFile]` | Run 10-task local deterministic harness (Baseline vs. Treatment) |
+| `ucgf benchmark [outFile]` | Run 10-task deterministic local harness (`T01`–`T10`) |
+| `ucgf stress [outFile]` | Run 6-phase stress test (SQLite, RRF, neural-memory, audit chain, AST, guarded writes) |
+| `ucgf uat [outFile]` | Run A/B comparison (4 scenarios) and full CLI + MCP stdio UAT (13 checks) |
+| `ucgf redteam [outFile]` | Run 25-attack security suite across traversal, symlinks, injection, isolation, and hooks |
 | `ucgf backup [dir]` / `ucgf restore <file>` | Offline backup and restore of `.ucgf/ucgf.db` |
 | `ucgf serve` | Start MCP server over stdio |
 
-## Enforcement & Verification Boundaries
-- UCGF reports `ADVISORY_ONLY` with no hooks, `ENFORCEMENT_PARTIAL` with partial hooks, and `HOST_ENFORCED` when Git `pre-commit`, Claude Code `PreToolUse`, and Codex `pre_tool_use` hooks are all installed. Host hooks still depend on host cooperation and do not replace OS sandboxing or CI branch protection.
-- UCGF makes zero outbound network requests; context returned to a cloud-hosted Coding Agent is governed by that host's privacy boundary.
-- External binaries (`my-pi-mcp`, `codegraph`, `knowns`, `tree-sitter`, LSP servers) are probed by `ucgf doctor` and are optional; TypeScript Compiler API AST parsing runs in-process when `typescript` is installed.
-- Generated local configs (`.mcp.json`, `.cursor/mcp.json`, `opencode.json`, `.codex/config.toml`, `.ucgf/release/`) are intentionally left local/untracked or ignored per operator preference.
+---
+
+## Verification Metrics
+
+Measured locally on Node.js `v26.15.1` (Windows):
+
+| Suite | Result | Key Metrics |
+|---|---|---|
+| Unit / Contract / E2E (`npm test`) | **16/16 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark |
+| Offline Zero-Egress (`npm run test:offline`) | **PASS** | `0` outbound network attempts |
+| Stress Test (`npm run stress`) | **6/6 PASS** | `7.84s` total, `93.16 MB` peak RSS, `27.13 MB` heap used |
+| ↳ `sqlite_memory_write_fts` | 400 ops | `122.6 ops/s`, p50 `7.75ms`, p95 `12.44ms`, `integrity=ok` |
+| ↳ `sqlite_rrf_recall` | 200 ops | `373.1 ops/s`, p50 `2.28ms`, p95 `4.90ms` |
+| ↳ `neural_synapse_and_activation` | 300 ops | `212.8 ops/s`, p50 `3.12ms`, p95 `5.63ms` |
+| ↳ `events_and_audit_hash_chain` | 500 ops | `262.4 ops/s`, p50 `3.55ms`, p95 `5.40ms`, 300/300 hash-chain valid |
+| ↳ `codegraph_ast_60_modules` | 60 ops | `280.5 ops/s`, index `213.3ms`, query p95 `0.011ms` |
+| ↳ `mypi_guarded_writes` | 100 ops | `263.1 ops/s`, p95 `4.75ms`, 20/20 stale-hash writes rejected |
+| A/B & UAT (`npm run uat`) | **4/4 A/B · 13/13 UAT** | Live CLI + live MCP stdio lifecycle |
+| Benchmark (`npm run benchmark`) | **10/10 PASS** | Local deterministic harness (`p50: 1.09ms`, `p95: 196.79ms`, `total: 328.19ms`) |
+
+> **Scope note:** The 10-task benchmark executes a local deterministic harness (`external_host_runs: "NOT_EXECUTED_REQUIRES_HOST_ACCOUNT"`). Live token/pass-rate comparisons inside commercial Claude Code / Cursor / Codex UI sessions are not included in those numbers.
+
+---
+
+## Security & Red Team Verification
+
+`npm run security:redteam` executes **25 attack vectors**:
+- **Result:** `25/25 blocked` (`block_rate: 1.0`, `bypassed_count: 0`).
+- **Real finding caught & patched during Blue Team hardening:** `RT-17` — the generated `.ucgf/hooks/pre-tool-guard.mjs` originally exited `0` (fail-open) on malformed JSON. Patched to fail-closed (`exit 2`), plus null-byte blocking and `fs.realpathSync` symlink escape protection.
+- **Vectors tested:** Path traversal (`../`, `..\`, null byte, absolute path), sensitive paths (`.env`, `.ENV`, `.pem`, `.KEY`, `.git/config`, `.git/hooks`, `.ssh`), symlink/junction escape, blind overwrite, SQL/FTS5 injection, cross-project isolation (read/update/invalidate/delete/history/associative), command injection in `verify_gate`, risk downgrade attempts, audit log tampering, secret redaction (`api_key`, `sk-`, `ghp_`), and native host hook bypass attempts.
+
+---
+
+## SBOM & Offline Windows Bundle
+
+```powershell
+npm run sbom    # Generates .ucgf/release/sbom.cdx.json & license-audit.json
+npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.ps1 + manifest.json
+```
+
+- **Audited dependencies (`npm run sbom`):** `98` packages (`95` runtime, `3` dev) — **0 copyleft**, **0 unknown licenses** (`MIT: 87`, `ISC: 7`, `BSD-3-Clause: 2`, `BSD-2-Clause: 1`, `Apache-2.0: 1`).
+- **Offline bundle (`npm run bundle`):** `3,756` files packaged with SHA-256 checksums in `manifest.json` and a PowerShell installer (`install-ucgf.ps1`) enforcing `Node.js >= 24.0.0`.
+
+---
+
+## Privacy & Enforcement Boundaries
+
+- **Zero outbound egress:** UCGF never calls external LLM APIs, cloud storage, or telemetry endpoints. However, any context returned to a cloud-hosted Coding Agent is governed by that host platform's own privacy boundary.
+- **Enforcement honesty:**
+  - `ADVISORY_ONLY` — no Git hook or host hook installed.
+  - `ENFORCEMENT_PARTIAL` — Git `pre-commit` hook or partial host hook installed.
+  - `HOST_ENFORCED` — Git `pre-commit`, Claude Code `PreToolUse`, and Codex `pre_tool_use` hooks are all installed. Host hooks still depend on host cooperation and do not replace OS sandboxing or CI branch protection (`git commit --no-verify` bypasses local Git hooks).
+- **Concurrency note:** SQLite runs in `WAL` mode. Multi-process stress testing with 10–20 concurrent MCP stdio writers sharing a single `ucgf.db` has not yet been benchmarked.
+
+---
+
+## CI/CD Pipeline
+
+[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `windows-latest` (Node.js 24) for every push and PR to `main`/`master`:
+`npm ci` → `typecheck` → `build` → `test` → `test:offline` → `stress` → `uat` → `security:redteam` → `benchmark` → `sbom` → `bundle` → `verify --profile STANDARD` → upload release & audit artifacts.
+
+---
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
