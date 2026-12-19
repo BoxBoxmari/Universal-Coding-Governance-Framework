@@ -55,8 +55,10 @@ jobs:
       - name: Build Windows Offline Bundle
         run: npm run bundle
 
-      - name: Diff-Bound Verification Gate
-        run: node dist/cli/index.js verify --profile STANDARD
+      - name: Initialize UCGF Policy & Verify Gate
+        run: |
+          node dist/cli/index.js init
+          node dist/cli/index.js verify --profile STANDARD
 
       - name: Upload Release & Audit Artifacts
         if: always()
