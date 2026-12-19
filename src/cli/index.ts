@@ -4,10 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { getGitSha, getProjectId } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
+import { probeExternalEngines } from "../adapters/ts-ast-engine.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
 import { detectHostHooks, installHostHooks } from "../kernel/host-hooks.js";
 import { loadPolicy } from "../kernel/policy-loader.js";
 import { MemoryStore } from "../memory/memory-store.js";
+import { runDeterministicBenchmark } from "../ops/benchmark.js";
+import { buildWindowsOfflineBundle, generateSbomAndLicenseAudit } from "../ops/release-tools.js";
 import { runVerifyGate } from "../verifier/verify-gate.js";
 import type { RiskProfile } from "../contracts/types.js";
 
@@ -156,6 +159,7 @@ switch (cmd) {
       git_hook_installed: hookInstalled,
       host_hooks: hostHooks,
       audit_chain: audit.verifyChain(),
+      engines: probeExternalEngines(),
       offline_mode: true,
       enforcement_level: enforcement,
     });
@@ -268,13 +272,41 @@ switch (cmd) {
     printJson({ status: "ok", restored_to: dest });
     break;
   }
+  case "sbom": {
+    const outDir = args[1];
+    const res = generateSbomAndLicenseAudit(root, outDir);
+    printJson({
+      status: "ok",
+      sbom_path: res.sbom_path,
+      audit_path: res.audit_path,
+      total_packages: res.report.total_packages,
+      runtime_packages: res.report.runtime_packages,
+      dev_packages: res.report.dev_packages,
+      by_license: res.report.by_license,
+      flagged_copyleft: res.report.flagged_copyleft,
+      unknown_licenses: res.report.unknown_licenses,
+    });
+    break;
+  }
+  case "bundle": {
+    const outDir = args[1];
+    const res = buildWindowsOfflineBundle(root, outDir);
+    printJson({ status: "ok", ...res });
+    break;
+  }
+  case "benchmark": {
+    const outPath = args[1] ?? path.join(root, ".ucgf", "release", "benchmark-report.json");
+    const res = runDeterministicBenchmark(outPath);
+    printJson({ status: "ok", report_path: res.report_path, report: res.report });
+    break;
+  }
   case "serve": {
     await import("../mcp/server.js");
     break;
   }
   default: {
     console.log(
-      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|policy check|memory health|memory decay|backup|restore|serve>",
+      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|policy check|memory health|memory decay|sbom|bundle|benchmark|backup|restore|serve>",
     );
   }
 }

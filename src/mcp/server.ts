@@ -134,19 +134,23 @@ export function createUcgfServer(workspaceRootInput?: string): {
         outcome: "ok",
       });
 
+      const lspDiagnostics = args.targets.flatMap((t) => codeGraph.getDiagnostics(t, gitSha));
+
       return toTextResult(
         createEnvelope({
           project_id: projectId,
           git_sha: gitSha,
           status: "ok",
           freshness: { index_sha: impact.index_sha, stale: impact.stale },
-          sources: ["codegraph:local-index"],
+          sources: [`codegraph:${codeGraph.getAstEngine()}`],
           data: {
             risk_profile: riskProfile,
+            ast_engine: codeGraph.getAstEngine(),
             direct_dependents: impact.direct_dependents,
             transitive_dependents: impact.transitive_dependents,
             affected_tests: impact.affected_tests,
             symbols: impact.symbols,
+            lsp_diagnostics: lspDiagnostics,
           },
         }),
       );

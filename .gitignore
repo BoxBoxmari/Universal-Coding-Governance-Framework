@@ -6,6 +6,7 @@ dist/
 .ucgf/audit/
 .ucgf/evidence/
 .ucgf/backups/
+.ucgf/release/
 *.tmp
 .env
 .env.*

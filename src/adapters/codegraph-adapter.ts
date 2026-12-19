@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { parseTsWithAst, type AstDiagnostic } from "./ts-ast-engine.js";
 
 const SOURCE_EXTENSIONS = new Set([
   ".ts",
@@ -152,7 +153,9 @@ export class CodeGraphAdapter {
   private reverseDeps = new Map<string, Set<string>>();
   private forwardDeps = new Map<string, Set<string>>();
   private symbolsByFile = new Map<string, CodeSymbol[]>();
+  private diagnosticsByFile = new Map<string, AstDiagnostic[]>();
   private fileContents = new Map<string, string>();
+  private astEngine: "typescript-compiler-api" | "regex-fallback" = "regex-fallback";
   private files: string[] = [];
 
   constructor(private readonly workspaceRoot: string) {}
@@ -162,7 +165,9 @@ export class CodeGraphAdapter {
     this.reverseDeps = new Map();
     this.forwardDeps = new Map();
     this.symbolsByFile = new Map();
+    this.diagnosticsByFile = new Map();
     this.fileContents = new Map();
+    this.astEngine = "regex-fallback";
 
     walkSourceFiles(this.workspaceRoot, this.workspaceRoot, this.files);
     const fileSet = new Set(this.files);
@@ -177,10 +182,10 @@ export class CodeGraphAdapter {
       }
       const ext = path.extname(rel);
       this.fileContents.set(rel, content);
-      this.symbolsByFile.set(rel, extractSymbols(content, ext));
 
       const imports: string[] = [];
       if (ext === ".py") {
+        this.symbolsByFile.set(rel, extractSymbols(content, ext));
         PY_IMPORT_RE.lastIndex = 0;
         let m: RegExpExecArray | null;
         while ((m = PY_IMPORT_RE.exec(content)) !== null) {
@@ -191,11 +196,22 @@ export class CodeGraphAdapter {
             imports.push(`${prefix}${rest}`);
           }
         }
+      } else if (ext === ".go" || ext === ".rs") {
+        this.symbolsByFile.set(rel, extractSymbols(content, ext));
       } else {
-        TS_IMPORT_RE.lastIndex = 0;
-        let match: RegExpExecArray | null;
-        while ((match = TS_IMPORT_RE.exec(content)) !== null) {
-          if (match[1]) imports.push(match[1]);
+        const parsed = parseTsWithAst(rel, content);
+        if (parsed) {
+          this.astEngine = parsed.engine;
+          this.symbolsByFile.set(rel, parsed.symbols);
+          this.diagnosticsByFile.set(rel, parsed.diagnostics);
+          imports.push(...parsed.imports);
+        } else {
+          this.symbolsByFile.set(rel, extractSymbols(content, ext));
+          TS_IMPORT_RE.lastIndex = 0;
+          let match: RegExpExecArray | null;
+          while ((match = TS_IMPORT_RE.exec(content)) !== null) {
+            if (match[1]) imports.push(match[1]);
+          }
         }
       }
 
@@ -219,6 +235,17 @@ export class CodeGraphAdapter {
       }
     }
     this.indexedSha = currentGitSha;
+  }
+
+  public getAstEngine(): "typescript-compiler-api" | "regex-fallback" {
+    return this.astEngine;
+  }
+
+  public getDiagnostics(relPath: string, currentGitSha: string | null): AstDiagnostic[] {
+    if (this.files.length === 0 || this.indexedSha !== currentGitSha) {
+      this.buildIndex(currentGitSha);
+    }
+    return this.diagnosticsByFile.get(normalizePosix(relPath).replace(/^\.\//, "")) ?? [];
   }
 
   public getSymbols(relPath: string, currentGitSha: string | null): CodeSymbol[] {
