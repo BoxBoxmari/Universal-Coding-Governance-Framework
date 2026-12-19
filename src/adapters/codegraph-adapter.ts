@@ -76,8 +76,30 @@ function isInsideGitWorkTree(root: string): boolean {
   for (;;) {
     if (fs.existsSync(path.join(dir, ".git"))) return true;
     const parent = path.dirname(dir);
-    if (parent === dir) return false;
+    if (parent === dir) break;
     dir = parent;
+  }
+  // Git can also be pointed at a repository/worktree via environment variables
+  // even when no ancestor `.git` exists; probe Git only in that uncommon setup.
+  if (
+    !process.env.GIT_DIR &&
+    !process.env.GIT_WORK_TREE &&
+    !process.env.GIT_COMMON_DIR
+  ) {
+    return false;
+  }
+  try {
+    const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 30_000,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    return out.trim() === "true";
+  } catch {
+    return false;
   }
 }
 

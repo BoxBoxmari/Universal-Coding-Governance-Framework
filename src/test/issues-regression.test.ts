@@ -1254,34 +1254,6 @@ test("review fix: CodeGraph honors .gitignore for a workspace nested inside a Gi
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
-  // A negative repository probe must not be cached: after `git init`, the
-  // parent .gitignore must immediately take effect on the next freshness scan.
-  const lateGitTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-codegraph-lategit-"));
-  try {
-    const pkg = path.join(lateGitTmp, "pkg");
-    fs.mkdirSync(pkg, { recursive: true });
-    fs.writeFileSync(
-      path.join(pkg, "keep.ts"),
-      "export function lateKeptFn() { return 1; }\n",
-      "utf8",
-    );
-    fs.writeFileSync(
-      path.join(pkg, "ignored.ts"),
-      "export function lateIgnoredFn() { return 2; }\n",
-      "utf8",
-    );
-    const cg = new CodeGraphAdapter(pkg);
-    assert.equal(cg.findSymbolReferences("lateIgnoredFn", null).length, 1);
-    git(lateGitTmp, ["init"]);
-    git(lateGitTmp, ["config", "user.email", "test@example.com"]);
-    git(lateGitTmp, ["config", "user.name", "Test"]);
-    fs.writeFileSync(path.join(lateGitTmp, ".gitignore"), "ignored.ts\n", "utf8");
-    assert.equal(cg.findSymbolReferences("lateIgnoredFn", null).length, 0);
-    assert.equal(cg.findSymbolReferences("lateKeptFn", null).length, 1);
-  } finally {
-    fs.rmSync(lateGitTmp, { recursive: true, force: true });
-  }
-
   // Gitlink submodule sources must be indexed, not dropped by the isFile() check.
   const subTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-codegraph-submodule-"));
   try {
@@ -1306,6 +1278,69 @@ test("review fix: CodeGraph honors .gitignore for a workspace nested inside a Gi
     assert.equal(subCg.findSymbolReferences("subFn", null).length, 1);
   } finally {
     fs.rmSync(subTmp, { recursive: true, force: true });
+  }
+});
+
+test("review fix: CodeGraph picks up .gitignore after git init in an ancestor directory", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-codegraph-lategit-"));
+  try {
+    const pkg = path.join(tmp, "pkg");
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkg, "keep.ts"),
+      "export function lateKeptFn() { return 1; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(pkg, "ignored.ts"),
+      "export function lateIgnoredFn() { return 2; }\n",
+      "utf8",
+    );
+    const cg = new CodeGraphAdapter(pkg);
+    assert.equal(cg.findSymbolReferences("lateIgnoredFn", null).length, 1);
+    git(tmp, ["init"]);
+    git(tmp, ["config", "user.email", "test@example.com"]);
+    git(tmp, ["config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(tmp, ".gitignore"), "ignored.ts\n", "utf8");
+    assert.equal(cg.findSymbolReferences("lateIgnoredFn", null).length, 0);
+    assert.equal(cg.findSymbolReferences("lateKeptFn", null).length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("review fix: CodeGraph honors GIT_DIR/GIT_WORK_TREE without an ancestor .git", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-codegraph-gitdir-"));
+  const prevGitDir = process.env.GIT_DIR;
+  const prevWorkTree = process.env.GIT_WORK_TREE;
+  try {
+    const repo = path.join(tmp, "repo");
+    const wt = path.join(tmp, "wt");
+    fs.mkdirSync(repo);
+    fs.mkdirSync(wt);
+    git(repo, ["init"]);
+    fs.writeFileSync(path.join(wt, ".gitignore"), "ignored.ts\n", "utf8");
+    fs.writeFileSync(
+      path.join(wt, "keep.ts"),
+      "export function envKeptFn() { return 1; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(wt, "ignored.ts"),
+      "export function envIgnoredFn() { return 2; }\n",
+      "utf8",
+    );
+    process.env.GIT_DIR = path.join(repo, ".git");
+    process.env.GIT_WORK_TREE = wt;
+    const cg = new CodeGraphAdapter(wt);
+    assert.equal(cg.findSymbolReferences("envKeptFn", null).length, 1);
+    assert.equal(cg.findSymbolReferences("envIgnoredFn", null).length, 0);
+  } finally {
+    if (prevGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = prevGitDir;
+    if (prevWorkTree === undefined) delete process.env.GIT_WORK_TREE;
+    else process.env.GIT_WORK_TREE = prevWorkTree;
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
