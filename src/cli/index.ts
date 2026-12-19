@@ -10,7 +10,10 @@ import { detectHostHooks, installHostHooks } from "../kernel/host-hooks.js";
 import { loadPolicy } from "../kernel/policy-loader.js";
 import { MemoryStore } from "../memory/memory-store.js";
 import { runDeterministicBenchmark } from "../ops/benchmark.js";
+import { runRedTeamSuite } from "../ops/redteam.js";
 import { buildWindowsOfflineBundle, generateSbomAndLicenseAudit } from "../ops/release-tools.js";
+import { runStressTest } from "../ops/stress-test.js";
+import { runUatAndAb } from "../ops/uat-ab.js";
 import { runVerifyGate } from "../verifier/verify-gate.js";
 import type { RiskProfile } from "../contracts/types.js";
 
@@ -300,13 +303,31 @@ switch (cmd) {
     printJson({ status: "ok", report_path: res.report_path, report: res.report });
     break;
   }
+  case "stress": {
+    const outPath = args[1] ?? path.join(root, ".ucgf", "release", "stress-report.json");
+    const res = runStressTest(outPath);
+    printJson({ status: res.report.all_passed ? "ok" : "failed", report_path: res.report_path, report: res.report });
+    process.exit(res.report.all_passed ? 0 : 1);
+  }
+  case "uat": {
+    const outPath = args[1] ?? path.join(root, ".ucgf", "release", "uat-ab-report.json");
+    const res = await runUatAndAb(outPath);
+    printJson({ status: res.report.uat.all_passed ? "ok" : "failed", report_path: res.report_path, report: res.report });
+    process.exit(res.report.uat.all_passed ? 0 : 1);
+  }
+  case "redteam": {
+    const outPath = args[1] ?? path.join(root, ".ucgf", "release", "redteam-report.json");
+    const res = runRedTeamSuite(outPath);
+    printJson({ status: res.report.bypassed_count === 0 ? "ok" : "findings", report_path: res.report_path, report: res.report });
+    process.exit(res.report.bypassed_count === 0 ? 0 : 1);
+  }
   case "serve": {
     await import("../mcp/server.js");
     break;
   }
   default: {
     console.log(
-      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|policy check|memory health|memory decay|sbom|bundle|benchmark|backup|restore|serve>",
+      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|policy check|memory health|memory decay|sbom|bundle|benchmark|stress|uat|redteam|backup|restore|serve>",
     );
   }
 }

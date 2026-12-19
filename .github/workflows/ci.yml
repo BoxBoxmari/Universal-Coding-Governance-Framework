@@ -1,22 +1,73 @@
-name: UCGF CI
+name: UCGF Production CI/CD Pipeline
 
 on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  verify:
+  verify-and-package:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: "npm"
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm test
-      - run: npm run test:offline
-      - run: node dist/cli/index.js verify --profile STANDARD
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Unit, Contract & E2E Tests
+        run: npm test
+
+      - name: Offline Zero-Egress Verification
+        run: npm run test:offline
+
+      - name: Stress Test Suite
+        run: npm run stress
+
+      - name: A/B Testing & Full UAT
+        run: npm run uat
+
+      - name: Red Team Security Exercise
+        run: npm run security:redteam
+
+      - name: Deterministic 10-Task Benchmark
+        run: npm run benchmark
+
+      - name: Generate CycloneDX 1.5 SBOM & License Audit
+        run: npm run sbom
+
+      - name: Build Windows Offline Bundle
+        run: npm run bundle
+
+      - name: Diff-Bound Verification Gate
+        run: node dist/cli/index.js verify --profile STANDARD
+
+      - name: Upload Release & Audit Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ucgf-ci-artifacts
+          path: |
+            .ucgf/release/sbom.cdx.json
+            .ucgf/release/license-audit.json
+            .ucgf/release/benchmark-report.json
+            .ucgf/release/stress-report.json
+            .ucgf/release/uat-ab-report.json
+            .ucgf/release/redteam-report.json
+            .ucgf/evidence/

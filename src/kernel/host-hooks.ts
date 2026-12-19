@@ -35,22 +35,36 @@ let payload;
 try {
   payload = JSON.parse(raw);
 } catch {
-  process.exit(0);
+  console.error("[ucgf-guard] BLOCKED malformed hook payload (fail-closed)");
+  process.exit(2);
 }
 
-const root = path.resolve(process.env.UCGF_WORKSPACE || process.cwd());
+const root = fs.realpathSync(path.resolve(process.env.UCGF_WORKSPACE || process.cwd()));
 const toolInput = payload.tool_input ?? payload.input ?? payload;
 const candidates = collectPaths(toolInput);
 
 for (const candidate of candidates) {
   const normalized = String(candidate);
+  if (normalized.includes("\\0")) {
+    console.error("[ucgf-guard] BLOCKED null-byte path");
+    process.exit(2);
+  }
   for (const re of SENSITIVE_RE) {
     if (re.test(normalized)) {
       console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
       process.exit(2);
     }
   }
-  const resolved = path.resolve(root, normalized);
+  let checkTarget = path.resolve(root, normalized);
+  const missing = [];
+  while (!fs.existsSync(checkTarget)) {
+    const parent = path.dirname(checkTarget);
+    if (parent === checkTarget) break;
+    missing.unshift(path.basename(checkTarget));
+    checkTarget = parent;
+  }
+  const realBase = fs.existsSync(checkTarget) ? fs.realpathSync(checkTarget) : checkTarget;
+  const resolved = path.join(realBase, ...missing);
   const rel = path.relative(root, resolved);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     console.error(\`[ucgf-guard] BLOCKED path outside workspace: \${normalized}\`);

@@ -17,6 +17,9 @@
     "sbom": "node dist/cli/index.js sbom",
     "bundle": "node dist/cli/index.js bundle",
     "benchmark": "node dist/cli/index.js benchmark",
+    "stress": "node dist/cli/index.js stress",
+    "uat": "node dist/cli/index.js uat",
+    "security:redteam": "node dist/cli/index.js redteam",
     "start": "node dist/mcp/server.js"
   },
   "dependencies": {
