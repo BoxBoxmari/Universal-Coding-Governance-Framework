@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getGitSha, getProjectId } from "../adapters/git-utils.js";
@@ -172,6 +173,30 @@ switch (cmd) {
     const profileIdx = args.indexOf("--profile");
     const profile = profileIdx !== -1 ? (args[profileIdx + 1] as RiskProfile) : undefined;
     const res = runVerifyGate({ workspaceRoot: root, policy, requestedProfile: profile });
+    const projectId = getProjectId(root);
+    const gitSha = getGitSha(root);
+    const dbPath = path.join(root, ".ucgf", "ucgf.db");
+    if (fs.existsSync(dbPath)) {
+      const db = new MemoryStore(dbPath);
+      db.recordEvent({
+        run_id: `cli_${randomUUID()}`,
+        agent_id: "ucgf-cli",
+        project_id: projectId,
+        git_sha: gitSha ?? "NO_GIT",
+        tool_name: "ucgf_verify_gate",
+        diff_sha256: res.diff_sha256_after,
+        outcome: res.verdict === "READY" ? "ok" : res.verdict === "BLOCKED" ? "blocked" : "incomplete",
+      });
+      db.close();
+    }
+    const audit = new AuditLogger(root);
+    audit.log({
+      action: "ucgf_verify",
+      project_id: projectId,
+      git_sha: gitSha,
+      status: res.verdict,
+      summary: `${res.evidence_id} profile=${res.risk_profile}`,
+    });
     printJson(res);
     process.exit(res.verdict === "READY" ? 0 : 1);
   }
