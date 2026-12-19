@@ -100,6 +100,86 @@ export class KnownsAdapter {
   }
 
   /**
+   * Writes a structured Markdown item (task, spec, or decision) with YAML frontmatter back to `.knowns/`.
+   */
+  public writeItem(params: {
+    kind: "task" | "spec" | "decision";
+    id: string;
+    title: string;
+    entity_key?: string;
+    status?: string;
+    valid_at?: string;
+    body: string;
+  }): { relPath: string; absPath: string } {
+    const folderName =
+      params.kind === "task" ? "tasks" : params.kind === "spec" ? "specs" : "decisions";
+    const safeId = params.id.replace(/[^A-Za-z0-9_-]/g, "_");
+    const dir = path.join(this.knownsRoot, folderName);
+    fs.mkdirSync(dir, { recursive: true });
+    const absPath = path.join(dir, `${safeId}.md`);
+    const lines = [
+      "---",
+      `id: ${safeId}`,
+      `title: ${params.title}`,
+      ...(params.entity_key ? [`entity_key: ${params.entity_key}`] : []),
+      `status: ${params.status ?? "active"}`,
+      `valid_at: ${params.valid_at ?? new Date().toISOString()}`,
+      "---",
+      "",
+      params.body.trim(),
+      "",
+    ];
+    fs.writeFileSync(absPath, lines.join("\n"), "utf8");
+    return {
+      relPath: path.relative(this.workspaceRoot, absPath).replace(/\\/g, "/"),
+      absPath,
+    };
+  }
+
+  /**
+   * Compiles active Knowns decisions and core UCGF governance workflow into synchronized host rule files.
+   */
+  public compileRules(): string[] {
+    const decisions = this.listItems("decision").filter((d) => d.status !== "superseded");
+    const decisionLines = decisions.map(
+      (d) => `- **${d.entity_key ?? d.id}** (${d.id}): ${d.title}`,
+    );
+    const body = [
+      "# UCGF Governance Rules (Auto-Compiled from `.knowns/`)",
+      "",
+      "Always follow this deterministic workflow using the `ucgf` MCP server:",
+      "1. Start coding tasks with `ucgf_context_brief`.",
+      "2. Before editing source files, run `ucgf_impact_check` on target files.",
+      "3. Write files with `ucgf_safe_write` using `expected_sha256` preconditions.",
+      "4. Before declaring completion, run `ucgf_verify_gate` and confirm verdict `READY`.",
+      "5. Record confirmed decisions and failure signatures with `ucgf_memory_record`.",
+      "",
+      "## Active Architecture Decisions",
+      ...(decisionLines.length > 0 ? decisionLines : ["- (none yet)"]),
+      "",
+    ].join("\n");
+
+    const targets = [
+      "AGENTS.md",
+      "CLAUDE.md",
+      ".cursor/rules/ucgf.mdc",
+      ".codex/ucgf.md",
+    ];
+    const written: string[] = [];
+    for (const rel of targets) {
+      const abs = path.join(this.workspaceRoot, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      const content =
+        rel.endsWith(".mdc")
+          ? `---\ndescription: UCGF Auto-Compiled Governance Rules\nalwaysApply: true\n---\n\n${body}`
+          : body;
+      fs.writeFileSync(abs, content, "utf8");
+      written.push(rel);
+    }
+    return written;
+  }
+
+  /**
    * Generates standard stdio MCP config files for supported hosts.
    */
   public writeHostConfigs(host: "all" | "claude" | "cursor" | "codex" | "opencode"): string[] {

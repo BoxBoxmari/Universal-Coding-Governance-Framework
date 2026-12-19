@@ -1,11 +1,42 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
-const IGNORE_DIRS = new Set(["node_modules", "dist", ".git", ".ucgf", ".agent", ".agents"]);
+const SOURCE_EXTENSIONS = new Set([
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".go",
+  ".rs",
+]);
+const IGNORE_DIRS = new Set([
+  "node_modules",
+  "dist",
+  ".git",
+  ".ucgf",
+  ".agent",
+  ".agents",
+  ".claude",
+  ".codex",
+  ".cursor",
+  ".opencode",
+  "__pycache__",
+  "target",
+]);
 
-const IMPORT_RE =
+const TS_IMPORT_RE =
   /(?:import\s+(?:[^'"]*from\s+)?|export\s+(?:[^'"]*from\s+)?|require\()\s*['"]([^'"]+)['"]/g;
+const PY_IMPORT_RE = /^\s*from\s+(\.[A-Za-z0-9_.]*)\s+import\s+/gm;
+
+export interface CodeSymbol {
+  name: string;
+  kind: "function" | "class" | "interface" | "type" | "const" | "struct" | "trait" | "enum";
+  line: number;
+  exported: boolean;
+}
 
 function normalizePosix(p: string): string {
   return p.replace(/\\/g, "/");
@@ -24,14 +55,15 @@ function walkSourceFiles(root: string, dir: string, acc: string[]): void {
 }
 
 function resolveRelativeImport(
-  root: string,
   fromRel: string,
   specifier: string,
   fileSet: Set<string>,
 ): string | null {
   if (!specifier.startsWith(".")) return null;
   const fromDir = path.dirname(fromRel);
-  const raw = normalizePosix(path.posix.normalize(path.posix.join(fromDir.replace(/\\/g, "/"), specifier)));
+  const raw = normalizePosix(
+    path.posix.normalize(path.posix.join(fromDir.replace(/\\/g, "/"), specifier)),
+  );
   const candidates = [
     raw,
     raw.replace(/\.js$/, ".ts"),
@@ -39,8 +71,10 @@ function resolveRelativeImport(
     `${raw}.ts`,
     `${raw}.tsx`,
     `${raw}.js`,
+    `${raw}.py`,
     `${raw}/index.ts`,
     `${raw}/index.js`,
+    `${raw}/__init__.py`,
   ];
   for (const c of candidates) {
     if (fileSet.has(c)) return c;
@@ -48,12 +82,77 @@ function resolveRelativeImport(
   return null;
 }
 
+function extractSymbols(content: string, ext: string): CodeSymbol[] {
+  const symbols: CodeSymbol[] = [];
+  const lines = content.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const lineNum = i + 1;
+
+    if (ext === ".py") {
+      const fn = line.match(/^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      if (fn?.[1]) symbols.push({ name: fn[1], kind: "function", line: lineNum, exported: !fn[1].startsWith("_") });
+      const cls = line.match(/^class\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+      if (cls?.[1]) symbols.push({ name: cls[1], kind: "class", line: lineNum, exported: !cls[1].startsWith("_") });
+      continue;
+    }
+
+    if (ext === ".go") {
+      const fn = line.match(/^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      if (fn?.[1]) symbols.push({ name: fn[1], kind: "function", line: lineNum, exported: /^[A-Z]/.test(fn[1]) });
+      const ty = line.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)\b/);
+      if (ty?.[1]) {
+        symbols.push({
+          name: ty[1],
+          kind: ty[2] === "interface" ? "interface" : "struct",
+          line: lineNum,
+          exported: /^[A-Z]/.test(ty[1]),
+        });
+      }
+      continue;
+    }
+
+    if (ext === ".rs") {
+      const fn = line.match(/^(pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+      if (fn?.[2]) symbols.push({ name: fn[2], kind: "function", line: lineNum, exported: Boolean(fn[1]) });
+      const ty = line.match(/^(pub\s+)?(struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+      if (ty?.[2] && ty[3]) {
+        symbols.push({
+          name: ty[3],
+          kind: ty[2] as "struct" | "enum" | "trait",
+          line: lineNum,
+          exported: Boolean(ty[1]),
+        });
+      }
+      continue;
+    }
+
+    // TS / JS
+    const tsMatch = line.match(
+      /^(export\s+(?:default\s+)?)?(?:async\s+)?(function|class|interface|type|enum|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/,
+    );
+    if (tsMatch?.[2] && tsMatch[3]) {
+      symbols.push({
+        name: tsMatch[3],
+        kind: tsMatch[2] as CodeSymbol["kind"],
+        line: lineNum,
+        exported: Boolean(tsMatch[1]),
+      });
+    }
+  }
+  return symbols;
+}
+
 /**
- * Deterministic local dependency graph analyzer (AST/import-level impact analysis).
+ * Deterministic multi-language local dependency & symbol graph analyzer.
  */
 export class CodeGraphAdapter {
   private indexedSha: string | null = null;
   private reverseDeps = new Map<string, Set<string>>();
+  private forwardDeps = new Map<string, Set<string>>();
+  private symbolsByFile = new Map<string, CodeSymbol[]>();
+  private fileContents = new Map<string, string>();
   private files: string[] = [];
 
   constructor(private readonly workspaceRoot: string) {}
@@ -61,6 +160,10 @@ export class CodeGraphAdapter {
   public buildIndex(currentGitSha: string | null): void {
     this.files = [];
     this.reverseDeps = new Map();
+    this.forwardDeps = new Map();
+    this.symbolsByFile = new Map();
+    this.fileContents = new Map();
+
     walkSourceFiles(this.workspaceRoot, this.workspaceRoot, this.files);
     const fileSet = new Set(this.files);
 
@@ -72,22 +175,113 @@ export class CodeGraphAdapter {
       } catch {
         continue;
       }
-      IMPORT_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = IMPORT_RE.exec(content)) !== null) {
-        const spec = match[1];
-        if (!spec) continue;
-        const resolved = resolveRelativeImport(this.workspaceRoot, rel, spec, fileSet);
-        if (!resolved) continue;
-        let deps = this.reverseDeps.get(resolved);
-        if (!deps) {
-          deps = new Set();
-          this.reverseDeps.set(resolved, deps);
+      const ext = path.extname(rel);
+      this.fileContents.set(rel, content);
+      this.symbolsByFile.set(rel, extractSymbols(content, ext));
+
+      const imports: string[] = [];
+      if (ext === ".py") {
+        PY_IMPORT_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = PY_IMPORT_RE.exec(content)) !== null) {
+          if (m[1]) {
+            const dots = m[1].match(/^\.+/)?.[0] ?? ".";
+            const rest = m[1].slice(dots.length).replace(/\./g, "/");
+            const prefix = dots.length === 1 ? "./" : "../".repeat(dots.length - 1);
+            imports.push(`${prefix}${rest}`);
+          }
         }
-        deps.add(rel);
+      } else {
+        TS_IMPORT_RE.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = TS_IMPORT_RE.exec(content)) !== null) {
+          if (match[1]) imports.push(match[1]);
+        }
+      }
+
+      for (const spec of imports) {
+        const resolved = resolveRelativeImport(rel, spec, fileSet);
+        if (!resolved) continue;
+
+        let rev = this.reverseDeps.get(resolved);
+        if (!rev) {
+          rev = new Set();
+          this.reverseDeps.set(resolved, rev);
+        }
+        rev.add(rel);
+
+        let fwd = this.forwardDeps.get(rel);
+        if (!fwd) {
+          fwd = new Set();
+          this.forwardDeps.set(rel, fwd);
+        }
+        fwd.add(resolved);
       }
     }
     this.indexedSha = currentGitSha;
+  }
+
+  public getSymbols(relPath: string, currentGitSha: string | null): CodeSymbol[] {
+    if (this.files.length === 0 || this.indexedSha !== currentGitSha) {
+      this.buildIndex(currentGitSha);
+    }
+    return this.symbolsByFile.get(normalizePosix(relPath).replace(/^\.\//, "")) ?? [];
+  }
+
+  public findSymbolReferences(
+    symbolName: string,
+    currentGitSha: string | null,
+  ): Array<{ file: string; line: number }> {
+    if (this.files.length === 0 || this.indexedSha !== currentGitSha) {
+      this.buildIndex(currentGitSha);
+    }
+    const escaped = symbolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`\\b${escaped}\\b`);
+    const hits: Array<{ file: string; line: number }> = [];
+    for (const [file, content] of this.fileContents.entries()) {
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (re.test(lines[i] ?? "")) {
+          hits.push({ file, line: i + 1 });
+          if (hits.length >= 100) return hits;
+        }
+      }
+    }
+    return hits;
+  }
+
+  /**
+   * Returns neighboring files (both forward & reverse deps) for graph-hop RRF ranking.
+   */
+  public getGraphNeighbors(
+    targets: string[],
+    depth: number = 1,
+    currentGitSha: string | null = null,
+  ): string[] {
+    if (this.files.length === 0 || this.indexedSha !== currentGitSha) {
+      this.buildIndex(currentGitSha);
+    }
+    const visited = new Set<string>(targets.map((t) => normalizePosix(t).replace(/^\.\//, "")));
+    let frontier = [...visited];
+    for (let d = 0; d < depth; d++) {
+      const next: string[] = [];
+      for (const node of frontier) {
+        for (const n of this.reverseDeps.get(node) ?? []) {
+          if (!visited.has(n)) {
+            visited.add(n);
+            next.push(n);
+          }
+        }
+        for (const n of this.forwardDeps.get(node) ?? []) {
+          if (!visited.has(n)) {
+            visited.add(n);
+            next.push(n);
+          }
+        }
+      }
+      frontier = next;
+    }
+    return [...visited].sort();
   }
 
   public analyzeImpact(params: {
@@ -98,6 +292,7 @@ export class CodeGraphAdapter {
     direct_dependents: string[];
     transitive_dependents: string[];
     affected_tests: string[];
+    symbols: Record<string, CodeSymbol[]>;
     stale: boolean;
     index_sha: string | null;
   } {
@@ -129,13 +324,19 @@ export class CodeGraphAdapter {
     }
 
     const affectedTests = [...direct, ...transitive, ...normalizedTargets].filter((f) =>
-      /\.test\.(ts|js|tsx|jsx)$/.test(f),
+      /(\.test\.(ts|js|tsx|jsx)|_test\.(py|go)|test_.*\.py)$/.test(f),
     );
+
+    const symbols: Record<string, CodeSymbol[]> = {};
+    for (const t of normalizedTargets) {
+      symbols[t] = this.symbolsByFile.get(t) ?? [];
+    }
 
     return {
       direct_dependents: [...direct].sort(),
       transitive_dependents: [...transitive].sort(),
       affected_tests: [...new Set(affectedTests)].sort(),
+      symbols,
       stale: this.indexedSha !== params.currentGitSha,
       index_sha: this.indexedSha,
     };

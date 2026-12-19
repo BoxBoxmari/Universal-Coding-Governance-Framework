@@ -88,6 +88,22 @@ CREATE TABLE IF NOT EXISTS execution_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_run ON execution_events(project_id, run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS synapses (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  src_memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  dst_memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  synapse_type TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 0.5,
+  reinforce_count INTEGER NOT NULL DEFAULT 1,
+  last_activated_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(project_id, src_memory_id, dst_memory_id, synapse_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_synapses_src ON synapses(project_id, src_memory_id);
+CREATE INDEX IF NOT EXISTS idx_synapses_dst ON synapses(project_id, dst_memory_id);
 `;
 
 export interface MemoryRecord {
@@ -499,6 +515,7 @@ export class MemoryStore {
     entity_key?: string;
     file_path?: string;
     error_sig?: string;
+    neighbor_files?: string[];
     as_of?: string;
     limit?: number;
   }): Array<MemoryRecord & { rrf_score: number }> {
@@ -574,6 +591,19 @@ export class MemoryStore {
       addRankList(matched);
     }
 
+    // Rank 4: CodeGraph neighbor-hop proximity
+    if (params.neighbor_files && params.neighbor_files.length > 0) {
+      const loweredNeighbors = params.neighbor_files.map((f) => f.replace(/\\/g, "/").toLowerCase());
+      const neighborMatched: string[] = [];
+      for (const r of baseRows) {
+        const fj = r.files_json.toLowerCase();
+        if (loweredNeighbors.some((nf) => fj.includes(nf))) {
+          neighborMatched.push(r.id);
+        }
+      }
+      addRankList(neighborMatched);
+    }
+
     return [...scores.entries()]
       .sort((a, b) => b[1] - a[1])
       .slice(0, limit)
@@ -581,6 +611,204 @@ export class MemoryStore {
         ...byId.get(id)!,
         rrf_score: Number(score.toFixed(6)),
       }));
+  }
+
+  public deleteByScope(projectId: string, scope: MemoryScope): number {
+    this.db.exec("BEGIN");
+    try {
+      const ids = this.db
+        .prepare("SELECT id FROM memories WHERE project_id = ? AND scope = ? AND status != 'deleted'")
+        .all(projectId, scope) as Array<{ id: string }>;
+      for (const row of ids) {
+        this.db
+          .prepare("DELETE FROM memories_fts WHERE id = ? AND project_id = ?")
+          .run(row.id, projectId);
+      }
+      const res = this.db
+        .prepare("UPDATE memories SET status = 'deleted' WHERE project_id = ? AND scope = ? AND status != 'deleted'")
+        .run(projectId, scope);
+      this.db.exec("COMMIT");
+      return Number(res.changes);
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  public listEvents(
+    projectId: string,
+    opts?: { task_id?: string; tool_name?: string; limit?: number },
+  ): ExecutionEventRecord[] {
+    const where = ["project_id = ?"];
+    const args: Array<string | number> = [projectId];
+    if (opts?.task_id) {
+      where.push("task_id = ?");
+      args.push(opts.task_id);
+    }
+    if (opts?.tool_name) {
+      where.push("tool_name = ?");
+      args.push(opts.tool_name);
+    }
+    args.push(opts?.limit ?? 20);
+    return this.db
+      .prepare(
+        `SELECT * FROM execution_events
+         WHERE ${where.join(" AND ")}
+         ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(...args) as unknown as ExecutionEventRecord[];
+  }
+
+  // --- Phase 2: neural-memory inherited (Typed Synapses, Spreading Activation, Hebbian, Ebbinghaus Decay) ---
+
+  public linkSynapse(params: {
+    project_id: string;
+    src_memory_id: string;
+    dst_memory_id: string;
+    synapse_type: "causes" | "fixes" | "relates_to" | "supersedes" | "co_edited" | "depends_on";
+    weight?: number;
+  }): { id: string; weight: number; reinforced: boolean } {
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare(
+        `SELECT id, weight, reinforce_count FROM synapses
+         WHERE project_id = ? AND src_memory_id = ? AND dst_memory_id = ? AND synapse_type = ?`,
+      )
+      .get(params.project_id, params.src_memory_id, params.dst_memory_id, params.synapse_type) as
+      | { id: string; weight: number; reinforce_count: number }
+      | undefined;
+
+    if (existing) {
+      // Hebbian reinforcement: firing together wires together, bounded smoothly at 1.0
+      const nextWeight = Number(Math.min(1.0, existing.weight + (1 - existing.weight) * 0.25).toFixed(4));
+      this.db
+        .prepare(
+          `UPDATE synapses SET weight = ?, reinforce_count = ?, last_activated_at = ?
+           WHERE id = ? AND project_id = ?`,
+        )
+        .run(nextWeight, existing.reinforce_count + 1, now, existing.id, params.project_id);
+      return { id: existing.id, weight: nextWeight, reinforced: true };
+    }
+
+    const id = `syn_${randomUUID()}`;
+    const initialWeight = Math.max(0.05, Math.min(1.0, params.weight ?? 0.5));
+    this.db
+      .prepare(
+        `INSERT INTO synapses (
+          id, project_id, src_memory_id, dst_memory_id, synapse_type,
+          weight, reinforce_count, last_activated_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        id,
+        params.project_id,
+        params.src_memory_id,
+        params.dst_memory_id,
+        params.synapse_type,
+        initialWeight,
+        now,
+        now,
+      );
+    return { id, weight: initialWeight, reinforced: false };
+  }
+
+  public applyEbbinghausDecay(params: {
+    project_id: string;
+    half_life_days?: number;
+    min_weight?: number;
+    now_iso?: string;
+  }): { decayed: number; pruned: number } {
+    const halfLife = params.half_life_days ?? 30;
+    const minWeight = params.min_weight ?? 0.05;
+    const nowMs = params.now_iso ? Date.parse(params.now_iso) : Date.now();
+
+    const rows = this.db
+      .prepare("SELECT id, weight, last_activated_at FROM synapses WHERE project_id = ?")
+      .all(params.project_id) as Array<{ id: string; weight: number; last_activated_at: string }>;
+
+    let decayed = 0;
+    let pruned = 0;
+    for (const r of rows) {
+      const elapsedDays = Math.max(0, (nowMs - Date.parse(r.last_activated_at)) / 86_400_000);
+      if (elapsedDays < 0.001) continue;
+      const newWeight = Number((r.weight * Math.pow(0.5, elapsedDays / halfLife)).toFixed(4));
+      if (newWeight < minWeight) {
+        this.db.prepare("DELETE FROM synapses WHERE id = ? AND project_id = ?").run(r.id, params.project_id);
+        pruned += 1;
+      } else {
+        this.db
+          .prepare("UPDATE synapses SET weight = ? WHERE id = ? AND project_id = ?")
+          .run(newWeight, r.id, params.project_id);
+        decayed += 1;
+      }
+    }
+    return { decayed, pruned };
+  }
+
+  public recallAssociative(params: {
+    project_id: string;
+    seed_ids: string[];
+    max_hops?: number;
+    hop_decay?: number;
+    limit?: number;
+  }): Array<MemoryRecord & { activation: number; hop: number; via_synapse: string }> {
+    const maxHops = params.max_hops ?? 3;
+    const hopDecay = params.hop_decay ?? 0.6;
+    const limit = params.limit ?? 10;
+
+    const activation = new Map<string, { score: number; hop: number; via: string }>();
+    let frontier: Array<{ id: string; energy: number }> = params.seed_ids.map((id) => ({
+      id,
+      energy: 1.0,
+    }));
+    const seedSet = new Set(params.seed_ids);
+
+    for (let hop = 1; hop <= maxHops && frontier.length > 0; hop++) {
+      const next: Array<{ id: string; energy: number }> = [];
+      for (const node of frontier) {
+        const edges = this.db
+          .prepare(
+            `SELECT src_memory_id, dst_memory_id, synapse_type, weight FROM synapses
+             WHERE project_id = ? AND (src_memory_id = ? OR dst_memory_id = ?)`,
+          )
+          .all(params.project_id, node.id, node.id) as Array<{
+          src_memory_id: string;
+          dst_memory_id: string;
+          synapse_type: string;
+          weight: number;
+        }>;
+
+        for (const e of edges) {
+          const neighbor = e.src_memory_id === node.id ? e.dst_memory_id : e.src_memory_id;
+          if (seedSet.has(neighbor)) continue;
+          const energy = node.energy * e.weight * hopDecay;
+          if (energy < 0.05) continue;
+          const prev = activation.get(neighbor);
+          if (!prev || energy > prev.score) {
+            activation.set(neighbor, { score: energy, hop, via: e.synapse_type });
+            next.push({ id: neighbor, energy });
+          }
+        }
+      }
+      frontier = next;
+    }
+
+    const sorted = [...activation.entries()].sort((a, b) => b[1].score - a[1].score).slice(0, limit);
+    const results: Array<MemoryRecord & { activation: number; hop: number; via_synapse: string }> = [];
+    for (const [id, info] of sorted) {
+      const row = this.db
+        .prepare("SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'active'")
+        .get(id, params.project_id) as unknown as MemoryRecord | undefined;
+      if (row) {
+        results.push({
+          ...row,
+          activation: Number(info.score.toFixed(4)),
+          hop: info.hop,
+          via_synapse: info.via,
+        });
+      }
+    }
+    return results;
   }
 
   // --- Memori-inherited: Execution-Native Event Trace & Context Pack ---
@@ -704,6 +932,7 @@ export class MemoryStore {
     active_memories: number;
     superseded_memories: number;
     edges: number;
+    synapses: number;
     events: number;
   } {
     const count = (sql: string, ...args: string[]) =>
@@ -719,6 +948,7 @@ export class MemoryStore {
         projectId,
       ),
       edges: count("SELECT COUNT(*) as c FROM edges WHERE project_id = ?", projectId),
+      synapses: count("SELECT COUNT(*) as c FROM synapses WHERE project_id = ?", projectId),
       events: count("SELECT COUNT(*) as c FROM execution_events WHERE project_id = ?", projectId),
     };
   }

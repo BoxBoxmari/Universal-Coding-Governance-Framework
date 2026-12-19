@@ -12,7 +12,7 @@ import {
   VerifyGateInputSchema,
 } from "../contracts/tools.js";
 import { CodeGraphAdapter } from "../adapters/codegraph-adapter.js";
-import { getGitSha, getProjectId } from "../adapters/git-utils.js";
+import { getGitSha, getProjectId, redactSecrets } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { MyPiAdapter } from "../adapters/my-pi-adapter.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
@@ -67,6 +67,11 @@ export function createUcgfServer(workspaceRootInput?: string): {
         budget_tokens: budget,
       });
       const lastState = memory.recallLastVerifiedState(projectId, args.task_id);
+      const recentEvents = memory.listEvents(projectId, { task_id: args.task_id, limit: 5 });
+      const symbolOverview: Record<string, unknown> = {};
+      for (const f of args.target_files ?? []) {
+        symbolOverview[f] = codeGraph.getSymbols(f, gitSha);
+      }
       const tasks = knowns.isAvailable() ? knowns.listItems("task") : [];
       const activeTask = args.task_id
         ? tasks.find((t) => t.id === args.task_id) ?? null
@@ -88,13 +93,15 @@ export function createUcgfServer(workspaceRootInput?: string): {
           project_id: projectId,
           git_sha: gitSha,
           status: knowns.isAvailable() ? "ok" : "degraded",
-          sources: knowns.isAvailable() ? ["sqlite:memories", "knowns:tasks"] : ["sqlite:memories"],
+          sources: knowns.isAvailable() ? ["sqlite:memories", "knowns:tasks", "codegraph:symbols"] : ["sqlite:memories"],
           data: {
             task: activeTask,
             active_decisions: pack.active_decisions,
             matching_failures: pack.matching_failures,
             entity_keys: pack.entity_keys,
+            symbol_overview: symbolOverview,
             last_verified_state: lastState,
+            recent_events: recentEvents,
             token_estimate: pack.token_estimate,
           },
         }),
@@ -139,6 +146,7 @@ export function createUcgfServer(workspaceRootInput?: string): {
             direct_dependents: impact.direct_dependents,
             transitive_dependents: impact.transitive_dependents,
             affected_tests: impact.affected_tests,
+            symbols: impact.symbols,
           },
         }),
       );
@@ -264,10 +272,75 @@ export function createUcgfServer(workspaceRootInput?: string): {
   // Tool 5: ucgf_memory_recall
   server.tool(
     "ucgf_memory_recall",
-    "Recall decisions, conventions, lessons, or failure signatures using deterministic RRF (FTS5 + recency + file/error affinity) and optional as_of point-in-time query.",
+    "Recall decisions, failure signatures, history, execution events, or associative neural-memory neighbors using deterministic RRF (FTS5 + CodeGraph neighbors + recency) or spreading activation.",
     MemoryRecallInputSchema.shape,
     async (args) => {
       const gitSha = getGitSha(workspaceRoot);
+      const mode = args.mode ?? "rrf";
+
+      if (mode === "history") {
+        if (!args.memory_id) {
+          return toTextResult(
+            createEnvelope({
+              project_id: projectId,
+              git_sha: gitSha,
+              status: "error",
+              error_code: "MISSING_MEMORY_ID",
+              data: { message: "memory_id is required for mode=history" },
+            }),
+          );
+        }
+        const history = memory.getHistory(projectId, args.memory_id);
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "ok",
+            sources: ["sqlite:memory_history"],
+            data: { items: history, ranking_method: "chronological_history" },
+          }),
+        );
+      }
+
+      if (mode === "events") {
+        const events = memory.listEvents(projectId, {
+          task_id: args.task_id,
+          limit: args.limit,
+        });
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "ok",
+            sources: ["sqlite:execution_events"],
+            data: { items: events, ranking_method: "chronological_events" },
+          }),
+        );
+      }
+
+      if (mode === "associative") {
+        const seeds = args.seed_ids ?? (args.memory_id ? [args.memory_id] : []);
+        const items = memory.recallAssociative({
+          project_id: projectId,
+          seed_ids: seeds,
+          max_hops: args.max_hops,
+          limit: args.limit,
+        });
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "ok",
+            sources: ["sqlite:synapses"],
+            data: { items, ranking_method: "spreading_activation" },
+          }),
+        );
+      }
+
+      const neighborFiles = args.file_path
+        ? codeGraph.getGraphNeighbors([args.file_path], 1, gitSha)
+        : undefined;
+
       const items = memory.recallRRF({
         project_id: projectId,
         query: args.query,
@@ -275,6 +348,7 @@ export function createUcgfServer(workspaceRootInput?: string): {
         entity_key: args.entity_key,
         file_path: args.file_path,
         error_sig: args.error_sig,
+        neighbor_files: neighborFiles,
         as_of: args.as_of,
         limit: args.limit,
       });
@@ -283,10 +357,10 @@ export function createUcgfServer(workspaceRootInput?: string): {
           project_id: projectId,
           git_sha: gitSha,
           status: "ok",
-          sources: ["sqlite:memories_fts"],
+          sources: neighborFiles ? ["sqlite:memories_fts", "codegraph:neighbors"] : ["sqlite:memories_fts"],
           data: {
             items,
-            ranking_method: "rrf_deterministic",
+            ranking_method: "rrf_deterministic_with_graph_hop",
           },
         }),
       );
@@ -296,10 +370,56 @@ export function createUcgfServer(workspaceRootInput?: string): {
   // Tool 6: ucgf_memory_record
   server.tool(
     "ucgf_memory_record",
-    "Add, update, invalidate, or delete deterministic memories with hash deduplication, history tracking, and entity_key supersession.",
+    "Add, update, invalidate, delete, delete_by_scope, or link_synapse (Hebbian neural-memory) with secret redaction, hash deduplication, history tracking, and entity_key supersession.",
     MemoryRecordInputSchema.shape,
     async (args) => {
       const gitSha = getGitSha(workspaceRoot) ?? "NO_GIT";
+
+      if (args.action === "delete_by_scope") {
+        const deleted = memory.deleteByScope(projectId, args.scope);
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "ok",
+            sources: ["sqlite:memories"],
+            data: { action_applied: "delete_by_scope", scope: args.scope, deleted },
+          }),
+        );
+      }
+
+      if (args.action === "link_synapse") {
+        if (!args.src_memory_id || !args.dst_memory_id || !args.synapse_type) {
+          return toTextResult(
+            createEnvelope({
+              project_id: projectId,
+              git_sha: gitSha,
+              status: "error",
+              error_code: "MISSING_SYNAPSE_FIELDS",
+              data: {
+                message: "src_memory_id, dst_memory_id, and synapse_type are required for link_synapse",
+              },
+            }),
+          );
+        }
+        const syn = memory.linkSynapse({
+          project_id: projectId,
+          src_memory_id: args.src_memory_id,
+          dst_memory_id: args.dst_memory_id,
+          synapse_type: args.synapse_type,
+          weight: args.weight,
+        });
+        return toTextResult(
+          createEnvelope({
+            project_id: projectId,
+            git_sha: gitSha,
+            status: "ok",
+            sources: ["sqlite:synapses"],
+            data: { action_applied: "link_synapse", ...syn },
+          }),
+        );
+      }
+
       if (args.action === "add") {
         if (!args.content) {
           return toTextResult(
@@ -317,7 +437,7 @@ export function createUcgfServer(workspaceRootInput?: string): {
           scope: args.scope,
           kind: args.kind,
           entity_key: args.entity_key,
-          content: args.content,
+          content: redactSecrets(args.content),
           source_ref: args.source_ref,
           git_sha: gitSha,
           files: args.files,
@@ -353,7 +473,7 @@ export function createUcgfServer(workspaceRootInput?: string): {
         ok = memory.updateMemory({
           project_id: projectId,
           id: args.id,
-          content: args.content,
+          content: redactSecrets(args.content),
           reason: args.reason ?? "manual_update",
         });
       } else if (args.action === "invalidate") {

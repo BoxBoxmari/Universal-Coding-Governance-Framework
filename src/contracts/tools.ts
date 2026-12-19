@@ -32,18 +32,39 @@ export const VerifyGateInputSchema = z.object({
 export type VerifyGateInput = z.infer<typeof VerifyGateInputSchema>;
 
 export const MemoryRecallInputSchema = z.object({
+  mode: z.enum(["rrf", "history", "events", "associative"]).optional(),
   query: z.string().optional(),
   scope: MemoryScopeSchema.optional(),
   entity_key: z.string().optional(),
   file_path: z.string().optional(),
   error_sig: z.string().optional(),
   as_of: z.string().optional(),
+  memory_id: z.string().optional(),
+  task_id: z.string().optional(),
+  seed_ids: z.array(z.string()).optional(),
+  max_hops: z.number().int().min(1).max(3).optional(),
   limit: z.number().int().min(1).max(50).optional(),
 });
 export type MemoryRecallInput = z.infer<typeof MemoryRecallInputSchema>;
 
+export const SynapseTypeSchema = z.enum([
+  "causes",
+  "fixes",
+  "relates_to",
+  "supersedes",
+  "co_edited",
+  "depends_on",
+]);
+
 export const MemoryRecordInputSchema = z.object({
-  action: z.enum(["add", "update", "invalidate", "delete"]),
+  action: z.enum([
+    "add",
+    "update",
+    "invalidate",
+    "delete",
+    "delete_by_scope",
+    "link_synapse",
+  ]),
   id: z.string().optional(),
   scope: MemoryScopeSchema.default("project"),
   kind: MemoryKindSchema.default("decision"),
@@ -54,5 +75,9 @@ export const MemoryRecordInputSchema = z.object({
   error_sig: z.string().optional(),
   reason: z.string().optional(),
   valid_at: z.string().optional(),
+  src_memory_id: z.string().optional(),
+  dst_memory_id: z.string().optional(),
+  synapse_type: SynapseTypeSchema.optional(),
+  weight: z.number().min(0.05).max(1.0).optional(),
 });
 export type MemoryRecordInput = z.infer<typeof MemoryRecordInputSchema>;

@@ -5,6 +5,7 @@ import path from "node:path";
 import { getGitSha, getProjectId } from "../adapters/git-utils.js";
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
+import { detectHostHooks, installHostHooks } from "../kernel/host-hooks.js";
 import { loadPolicy } from "../kernel/policy-loader.js";
 import { MemoryStore } from "../memory/memory-store.js";
 import { runVerifyGate } from "../verifier/verify-gate.js";
@@ -90,17 +91,27 @@ switch (cmd) {
     printJson({ status: "ok", ...res });
     break;
   }
+  case "compile-rules": {
+    const knowns = new KnownsAdapter(root);
+    const written = knowns.compileRules();
+    printJson({ status: "ok", rules_written: written });
+    break;
+  }
   case "install-hooks": {
-    const hooksDir = path.join(root, ".git", "hooks");
-    if (!fs.existsSync(path.join(root, ".git"))) {
-      console.error("[ucgf] not a git repository; run git init first");
-      process.exit(1);
+    const hostArg = (args.includes("--host") ? args[args.indexOf("--host") + 1] : "all") as
+      | "all"
+      | "claude"
+      | "codex";
+    let gitHookPath: string | null = null;
+    if (fs.existsSync(path.join(root, ".git"))) {
+      const hooksDir = path.join(root, ".git", "hooks");
+      fs.mkdirSync(hooksDir, { recursive: true });
+      gitHookPath = path.join(hooksDir, "pre-commit");
+      const hookScript = `#!/bin/sh\n# UCGF pre-commit verification gate\nnode dist/cli/index.js verify --profile STANDARD\n`;
+      fs.writeFileSync(gitHookPath, hookScript, { encoding: "utf8", mode: 0o755 });
     }
-    fs.mkdirSync(hooksDir, { recursive: true });
-    const hookPath = path.join(hooksDir, "pre-commit");
-    const hookScript = `#!/bin/sh\n# UCGF pre-commit verification gate\nnode dist/cli/index.js verify --profile STANDARD\n`;
-    fs.writeFileSync(hookPath, hookScript, { encoding: "utf8", mode: 0o755 });
-    printJson({ status: "ok", hook_installed: hookPath });
+    const native = installHostHooks(root, hostArg);
+    printJson({ status: "ok", git_hook_installed: gitHookPath, native_hooks: native });
     break;
   }
   case "doctor": {
@@ -126,6 +137,13 @@ switch (cmd) {
     const hookInstalled =
       fs.existsSync(preCommitHook) &&
       fs.readFileSync(preCommitHook, "utf8").includes("UCGF pre-commit");
+    const hostHooks = detectHostHooks(root);
+    const enforcement =
+      hostHooks.claude_hook && hostHooks.codex_hook && hookInstalled
+        ? "HOST_ENFORCED"
+        : hookInstalled || hostHooks.claude_hook || hostHooks.codex_hook
+          ? "ENFORCEMENT_PARTIAL"
+          : "ADVISORY_ONLY";
     printJson({
       node_version: process.version,
       node_gte_24: nodeMajor >= 24,
@@ -136,9 +154,10 @@ switch (cmd) {
       sqlite_ok: dbOk,
       knowns_available: knowns.isAvailable(),
       git_hook_installed: hookInstalled,
+      host_hooks: hostHooks,
       audit_chain: audit.verifyChain(),
       offline_mode: true,
-      enforcement_level: hookInstalled ? "ENFORCEMENT_PARTIAL" : "ADVISORY_ONLY",
+      enforcement_level: enforcement,
     });
     break;
   }
@@ -210,14 +229,17 @@ switch (cmd) {
   }
   case "memory": {
     const sub = args[1] ?? "health";
+    const db = new MemoryStore(path.join(root, ".ucgf", "ucgf.db"));
     if (sub === "health") {
-      const db = new MemoryStore(path.join(root, ".ucgf", "ucgf.db"));
       printJson({
         integrity_ok: db.integrityCheck(),
         stats: db.getStats(getProjectId(root)),
       });
-      db.close();
+    } else if (sub === "decay") {
+      const res = db.applyEbbinghausDecay({ project_id: getProjectId(root) });
+      printJson({ status: "ok", ...res });
     }
+    db.close();
     break;
   }
   case "backup": {
@@ -252,7 +274,7 @@ switch (cmd) {
   }
   default: {
     console.log(
-      "Usage: ucgf <init|connect|sync|install-hooks|doctor|status|verify|policy check|memory health|backup|restore|serve>",
+      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|policy check|memory health|memory decay|backup|restore|serve>",
     );
   }
 }
