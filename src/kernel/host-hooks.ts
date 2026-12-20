@@ -56,6 +56,29 @@ function isSensitivePath(value) {
   return false;
 }
 
+function relativeIfInside(base, abs) {
+  const rel = path.relative(base, abs);
+  if (rel === "") return "";
+  if (
+    rel === ".." ||
+    rel.startsWith(".." + path.sep) ||
+    rel.startsWith("../") ||
+    path.isAbsolute(rel)
+  ) {
+    return null;
+  }
+  return rel;
+}
+
+function submittedWorkspacePath(inputPath) {
+  const rawAbs = path.resolve(root, inputPath);
+  for (const base of [root, workspaceAlias]) {
+    const rel = relativeIfInside(base, rawAbs);
+    if (rel !== null) return rel;
+  }
+  return null;
+}
+
 function resolvePathWithRealAncestor(targetPath) {
   let checkTarget = targetPath;
   const missing = [];
@@ -74,7 +97,10 @@ function isSensitiveShellToken(token) {
   const eq = candidate.lastIndexOf("=");
   if (eq !== -1 && candidate.slice(0, eq).startsWith("-")) candidate = candidate.slice(eq + 1);
   candidate = candidate.replace(/\\\\/g, "/");
-  const abs = resolvePathWithRealAncestor(path.resolve(root, candidate));
+  const rawAbs = path.resolve(root, candidate);
+  const submitted = submittedWorkspacePath(candidate);
+  if (submitted !== null && isSensitivePath(submitted.replace(/\\\\/g, "/"))) return true;
+  const abs = resolvePathWithRealAncestor(rawAbs);
   const rel = path.relative(root, abs);
   const outside =
     rel === ".." ||
@@ -113,7 +139,8 @@ try {
   process.exit(2);
 }
 
-const root = fs.realpathSync(path.resolve(process.env.UCGF_WORKSPACE || process.cwd()));
+const workspaceAlias = path.resolve(process.env.UCGF_WORKSPACE || process.cwd());
+const root = fs.realpathSync(workspaceAlias);
 const toolInput = payload.tool_input ?? payload.input ?? payload;
 const candidates = collectPaths(toolInput);
 
@@ -159,8 +186,13 @@ for (const candidate of candidates) {
     console.error("[ucgf-guard] BLOCKED null-byte path");
     process.exit(2);
   }
-  let checkTarget = path.resolve(root, normalized);
-  const resolved = resolvePathWithRealAncestor(checkTarget);
+  const rawAbs = path.resolve(root, normalized);
+  const submitted = submittedWorkspacePath(normalized);
+  if (submitted !== null && isSensitivePath(submitted.replace(/\\\\/g, "/"))) {
+    console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
+    process.exit(2);
+  }
+  const resolved = resolvePathWithRealAncestor(rawAbs);
   const rel = path.relative(root, resolved);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     console.error(\`[ucgf-guard] BLOCKED path outside workspace: \${normalized}\`);

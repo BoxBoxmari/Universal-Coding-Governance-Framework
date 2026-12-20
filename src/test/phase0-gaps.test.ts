@@ -197,6 +197,31 @@ test("gap 2: guard blocks abbreviated --no-verify, git hook deletion, and cd int
     ];
     for (const c of mustAllow) assert.equal(runGuard(c), 0, `must allow: ${c}`);
 
+    // A protected name that is a symlink to an ordinary file must still be
+    // blocked by the submitted path, not only by the resolved target path.
+    const targetPath = path.join(tmp, "src", "ordinary.json");
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, "{}\n", "utf8");
+    const settingsPath = path.join(tmp, ".claude", "settings.json");
+    fs.rmSync(settingsPath, { force: true });
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(targetPath, settingsPath, "file");
+      symlinkCreated = true;
+    } catch {
+      // Some Windows environments disallow file symlinks without elevation.
+    }
+    if (symlinkCreated) {
+      assert.equal(runGuard("rm .claude/settings.json"), 2);
+      const nativeViaLink = spawnSync(process.execPath, [path.join(tmp, script_path)], {
+        input: JSON.stringify({ tool_input: { file_path: settingsPath, content: "{}\n" } }),
+        env: { ...process.env, UCGF_WORKSPACE: tmp },
+        encoding: "utf8",
+      });
+      assert.equal(nativeViaLink.status, 2, "native write through protected-name symlink must block");
+      fs.rmSync(settingsPath, { force: true });
+    }
+
     // A workspace nested under .claude (e.g. Claude worktrees) must not block
     // ordinary paths just because an ancestor path contains .claude.
     const nestedRoot = path.join(tmp, ".claude", "worktrees", "task");
