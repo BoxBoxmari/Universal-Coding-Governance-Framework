@@ -196,6 +196,42 @@ test("gap 2: guard blocks abbreviated --no-verify, git hook deletion, and cd int
       "git commit -m 'docs: audit reanchor'",
     ];
     for (const c of mustAllow) assert.equal(runGuard(c), 0, `must allow: ${c}`);
+
+    // A workspace nested under .claude (e.g. Claude worktrees) must not block
+    // ordinary paths just because an ancestor path contains .claude.
+    const nestedRoot = path.join(tmp, ".claude", "worktrees", "task");
+    fs.mkdirSync(nestedRoot, { recursive: true });
+    const nestedScript = path.join(
+      nestedRoot,
+      installHostHooks(nestedRoot, "claude").script_path,
+    );
+    const runNested = (payload: unknown): number =>
+      spawnSync(process.execPath, [nestedScript], {
+        input: JSON.stringify(payload),
+        env: { ...process.env, UCGF_WORKSPACE: nestedRoot },
+        encoding: "utf8",
+      }).status ?? 1;
+    assert.equal(
+      runNested({
+        tool_input: {
+          file_path: path.join(nestedRoot, "src", "index.ts"),
+          content: "export const x = 1;\n",
+        },
+      }),
+      0,
+    );
+    assert.equal(
+      runNested({
+        tool_input: { command: `node "${path.join(nestedRoot, "src", "index.js")}"` },
+      }),
+      0,
+    );
+    assert.equal(
+      runNested({
+        tool_input: { file_path: path.join(nestedRoot, ".claude", "settings.json") },
+      }),
+      2,
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

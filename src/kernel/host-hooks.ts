@@ -56,6 +56,21 @@ function isSensitivePath(value) {
   return false;
 }
 
+function isSensitiveShellToken(token) {
+  let candidate = token;
+  const eq = candidate.lastIndexOf("=");
+  if (eq !== -1 && candidate.slice(0, eq).startsWith("-")) candidate = candidate.slice(eq + 1);
+  candidate = candidate.replace(/\\\\/g, "/");
+  const abs = path.resolve(root, candidate);
+  const rel = path.relative(root, abs);
+  const outside =
+    rel === ".." ||
+    rel.startsWith(".." + path.sep) ||
+    rel.startsWith("../") ||
+    path.isAbsolute(rel);
+  return isSensitivePath(outside ? abs.replace(/\\\\/g, "/") : rel.replace(/\\\\/g, "/"));
+}
+
 const SHELL_TOKEN_RE = /[^\\s"'\\x60;&|()<>=]+/g;
 
 // git accepts any unambiguous prefix of a long option, so "--no-veri" is
@@ -119,7 +134,7 @@ if (commandStr) {
     process.exit(2);
   }
   const commandTokens = commandViews.flatMap((view) => view.match(SHELL_TOKEN_RE) ?? []);
-  if (commandTokens.some((token) => isSensitivePath(token))) {
+  if (commandTokens.some((token) => isSensitiveShellToken(token))) {
     console.error(\`[ucgf-guard] BLOCKED sensitive or protected path in shell command: \${commandStr.slice(0, 120)}\`);
     process.exit(2);
   }
@@ -129,10 +144,6 @@ for (const candidate of candidates) {
   const normalized = String(candidate);
   if (normalized.includes("\\0")) {
     console.error("[ucgf-guard] BLOCKED null-byte path");
-    process.exit(2);
-  }
-  if (isSensitivePath(normalized)) {
-    console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
     process.exit(2);
   }
   let checkTarget = path.resolve(root, normalized);
@@ -148,6 +159,10 @@ for (const candidate of candidates) {
   const rel = path.relative(root, resolved);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     console.error(\`[ucgf-guard] BLOCKED path outside workspace: \${normalized}\`);
+    process.exit(2);
+  }
+  if (isSensitivePath(rel.replace(/\\\\/g, "/"))) {
+    console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
     process.exit(2);
   }
 }
