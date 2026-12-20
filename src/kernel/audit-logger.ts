@@ -287,10 +287,15 @@ export class AuditLogger {
       // Keep append O(1) in the normal case: trust the checkpoint count when it
       // anchors the current tail; only scan the log for missing/corrupt/drifted
       // checkpoints (first write, crash recovery, external modification).
-      const countBefore =
-        checkpoint.kind === "ok" && checkpoint.head_hash === prevHash
-          ? checkpoint.count
-          : this.countLogEntries();
+      // Gap 3 (post-#17): only advance a checkpoint that still anchors the tail,
+      // or start one at genesis. A missing/corrupt/drifted checkpoint means the
+      // log or the checkpoint was changed outside this class; re-anchoring here
+      // would let "truncate + delete checkpoint + any write" verify as valid.
+      // The entry is still appended (never drop audit data); recovery is the
+      // explicit, logged `reanchor()`.
+      const anchored = checkpoint.kind === "ok" && checkpoint.head_hash === prevHash;
+      const genesis = checkpoint.kind === "missing" && prevHash === "GENESIS";
+      const countBefore = anchored ? checkpoint.count : 0;
       const timestamp = new Date().toISOString();
       const payload = JSON.stringify({
         timestamp,
@@ -313,6 +318,7 @@ export class AuditLogger {
         entry_hash,
       };
       fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, "utf8");
+      if (!anchored && !genesis) return entry;
       // Head checkpoint lets verifyChain detect tail truncation/rewrites of the
       // log file itself (an attacker able to rewrite BOTH files can still forge
       // an unkeyed chain; that limit stays documented). Atomic temp+rename keeps
@@ -320,6 +326,91 @@ export class AuditLogger {
       this.writeCheckpointAtomic(countBefore + 1, entry_hash, timestamp);
       return entry;
     });
+  }
+
+  /**
+   * Gap 3 (post-#17): explicit operator recovery after a checkpoint went
+   * missing/corrupt/out of sync. Refuses a log whose hash links are broken,
+   * then appends an `audit_reanchored` entry (so the event stays in the chain
+   * forever) and anchors the checkpoint to it. Intended for a human via
+   * `ucgf audit reanchor --reason ...`, never for an agent tool surface.
+   */
+  public reanchor(params: { project_id: string; git_sha: string | null; reason: string }): AuditEntry {
+    return this.withLock(() => {
+      const links = this.verifyLinks();
+      if (!links.valid) {
+        throw new Error(
+          `Refusing to re-anchor: audit log hash links are broken at line ${links.brokenAt} (${links.reason}).`,
+        );
+      }
+      const before = this.readCheckpointState();
+      const prevHash = this.readTailHash();
+      const timestamp = new Date().toISOString();
+      const summary =
+        `reason=${JSON.stringify(params.reason)} entries=${links.count} ` +
+        `previous_checkpoint=${before.kind === "ok" ? `${before.count}:${before.head_hash.slice(0, 12)}` : before.kind}`;
+      const payload = JSON.stringify({
+        timestamp,
+        action: "audit_reanchored",
+        project_id: params.project_id,
+        git_sha: params.git_sha,
+        status: "ok",
+        summary,
+        prev_hash: prevHash,
+      });
+      const entry_hash = createHash("sha256").update(payload).digest("hex");
+      const entry: AuditEntry = {
+        timestamp,
+        action: "audit_reanchored",
+        project_id: params.project_id,
+        git_sha: params.git_sha,
+        status: "ok",
+        summary,
+        prev_hash: prevHash,
+        entry_hash,
+      };
+      fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, "utf8");
+      this.writeCheckpointAtomic(links.count + 1, entry_hash, timestamp);
+      return entry;
+    });
+  }
+
+  /** Hash-link check of the log alone (no checkpoint). Caller holds the lock. */
+  private verifyLinks(): { valid: boolean; count: number; brokenAt?: number; reason?: string } {
+    if (!fs.existsSync(this.logPath)) return { valid: true, count: 0 };
+    const content = fs.readFileSync(this.logPath, "utf8").trim();
+    if (!content) return { valid: true, count: 0 };
+    const lines = content.split(/\r?\n/);
+    let expectedPrev = "GENESIS";
+    for (let i = 0; i < lines.length; i++) {
+      let entry: AuditEntry;
+      try {
+        entry = JSON.parse(lines[i]!) as AuditEntry;
+      } catch {
+        return { valid: false, count: lines.length, brokenAt: i, reason: "invalid_json_line" };
+      }
+      if (entry.prev_hash !== expectedPrev) {
+        return { valid: false, count: lines.length, brokenAt: i, reason: "prev_hash_mismatch" };
+      }
+      const expectedHash = createHash("sha256")
+        .update(
+          JSON.stringify({
+            timestamp: entry.timestamp,
+            action: entry.action,
+            project_id: entry.project_id,
+            git_sha: entry.git_sha,
+            status: entry.status,
+            summary: entry.summary,
+            prev_hash: entry.prev_hash,
+          }),
+        )
+        .digest("hex");
+      if (entry.entry_hash !== expectedHash) {
+        return { valid: false, count: lines.length, brokenAt: i, reason: "entry_hash_mismatch" };
+      }
+      expectedPrev = entry.entry_hash;
+    }
+    return { valid: true, count: lines.length };
   }
 
   public verifyChain(): {
@@ -413,7 +504,16 @@ export class AuditLogger {
         }
         return { valid: true, count: lines.length, checkpoint_verified: true };
       }
-      return { valid: true, count: lines.length, checkpoint_verified: false };
+      // Gap 3 (post-#17): entries without a checkpoint mean the checkpoint was
+      // deleted (log() always writes one from genesis on). Truncating the log and
+      // deleting audit-head.json must not verify as valid.
+      return {
+        valid: false,
+        count: lines.length,
+        brokenAt: 0,
+        reason: "checkpoint_missing",
+        checkpoint_verified: false,
+      };
     });
   }
 }

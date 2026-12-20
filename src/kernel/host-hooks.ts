@@ -13,16 +13,28 @@ const SENSITIVE_RE = [
   /\\.key(\\s|"|'|$)/i,
   /\\.p12(\\s|"|'|$)/i,
   /(^|[\\\\/\\s"'=])\\.ssh([\\\\/\\s"']|$)/i,
-  /(^|[\\\\/\\s"'=])\\.git[\\\\/](config|hooks|HEAD)(\\s|"|'|$)/i,
+  // Gap 2 (post-#17): files INSIDE .git/hooks (e.g. .git/hooks/pre-commit) must match too.
+  /(^|[\\\\/\\s"'=])\\.git[\\\\/](config|hooks|HEAD)([\\\\/\\s"']|$)/i,
   // Governance-protected paths: an agent must not disable or rewrite its own guard/policy.
   /(^|[\\\\/\\s"'=])\\.claude[\\\\/]settings(\\.local)?\\.json(\\s|"|'|$)/i,
   /(^|[\\\\/\\s"'=])\\.codex[\\\\/](hooks\\.json|config\\.toml)(\\s|"|'|$)/i,
   /(^|[\\\\/\\s"'=])\\.ucgf[\\\\/](policy\\.json|hooks|audit|backups)/i,
-  /(^|[\\\\/\\s"'=])\\.knowns[\\\\/]tasks[\\\\/]/i,
+  /(^|[\\\\/\\s"'=])\\.knowns[\\\\/]tasks([\\\\/\\s"']|$)/i,
   /(^|[\\\\/\\s"'=])\\.mcp\\.json(\\s|"|'|$)/i,
   /(^|[\\\\/\\s"'=])\\.cursor[\\\\/]mcp\\.json(\\s|"|'|$)/i,
   /(^|[\\\\/\\s"'=])opencode\\.jsonc?(\\s|"|'|$)/i,
 ];
+
+// Gap 2 (post-#17): a protected directory used as an operand by itself
+// ("cd .claude", "pushd .knowns", "rm -rf .ucgf/") lets the next command use a
+// relative path that no file pattern above can see. Paths inside these dirs are
+// still judged by SENSITIVE_RE, so ".knowns/decisions/x.md" stays usable.
+const PROTECTED_DIR_OPERAND_RE =
+  /(^|[\\\\/\\s"'=;&|(<>])\\.(git|ucgf|knowns|claude|codex|cursor)[\\\\/]?(?=[\\s"';&|)<>]|$)/i;
+
+// git accepts any unambiguous prefix of a long option, so "--no-veri" is
+// --no-verify. "--no-ver" is ambiguous today (--no-verbose) but blocked too.
+const NO_VERIFY_RE = /--no-ver(?:i|if|ify)?(?![\\w-])/i;
 
 function collectPaths(obj, acc = []) {
   if (!obj || typeof obj !== "object") return acc;
@@ -63,16 +75,25 @@ if (commandStr) {
   // issue #7: cover --no-verify, its short form 'git commit -n' (including quoted
   // arguments such as '-n'), and hooksPath overrides.
   const normalizedCommand = commandStr.replace(/["']/g, " ");
+  // Shell quoting/escaping can split a name (.cl''aude, .git/ho""oks, .cl\\aude);
+  // match against both the raw command (keeps Windows "\\" separators) and a
+  // copy with quotes, backticks and backslashes removed.
+  const splicedCommand = commandStr.replace(/["'\\\\\`]/g, "");
+  const commandViews = [commandStr, splicedCommand];
   if (
-    /--no-verify\\b/i.test(normalizedCommand) ||
+    NO_VERIFY_RE.test(normalizedCommand) ||
     /\\bgit\\b[^\\n]*\\bcommit\\b[^\\n]*\\s-[A-Za-z]*n[A-Za-z]*(?=\\s|$)/i.test(normalizedCommand) ||
     /\\bcore\\.hooksPath\\b/i.test(normalizedCommand)
   ) {
     console.error("[ucgf-guard] BLOCKED hook bypass attempt in shell command");
     process.exit(2);
   }
+  if (commandViews.some((view) => PROTECTED_DIR_OPERAND_RE.test(view))) {
+    console.error(\`[ucgf-guard] BLOCKED shell operand is a protected directory: \${commandStr.slice(0, 120)}\`);
+    process.exit(2);
+  }
   for (const re of SENSITIVE_RE) {
-    if (re.test(commandStr)) {
+    if (commandViews.some((view) => re.test(view))) {
       console.error(\`[ucgf-guard] BLOCKED sensitive path reference in shell command: \${commandStr.slice(0, 120)}\`);
       process.exit(2);
     }
@@ -246,10 +267,15 @@ export function installHostHooks(
 
 export function detectHostHooks(workspaceRoot: string): {
   guard_script: boolean;
+  guard_script_current: boolean;
   claude_hook: boolean;
   codex_hook: boolean;
 } {
-  const guardScript = fs.existsSync(path.join(workspaceRoot, ".ucgf", "hooks", "pre-tool-guard.mjs"));
+  const guardPath = path.join(workspaceRoot, ".ucgf", "hooks", "pre-tool-guard.mjs");
+  const guardScript = fs.existsSync(guardPath);
+  // Gap 1 (post-#17): the guard is a generated file; a repo that ran
+  // install-hooks before a guard fix keeps the old, weaker script forever.
+  const guardScriptCurrent = guardScript && fs.readFileSync(guardPath, "utf8") === GUARD_SCRIPT_SOURCE;
   const claudePath = path.join(workspaceRoot, ".claude", "settings.json");
   const claudeHook =
     fs.existsSync(claudePath) &&
@@ -258,5 +284,10 @@ export function detectHostHooks(workspaceRoot: string): {
   const codexHook =
     fs.existsSync(codexPath) &&
     fs.readFileSync(codexPath, "utf8").includes("pre-tool-guard.mjs");
-  return { guard_script: guardScript, claude_hook: claudeHook, codex_hook: codexHook };
+  return {
+    guard_script: guardScript,
+    guard_script_current: guardScriptCurrent,
+    claude_hook: claudeHook,
+    codex_hook: codexHook,
+  };
 }

@@ -130,7 +130,12 @@ test("issue #1/#2: default sensitive paths, policy write refusal, exact impact m
       // #1: MCP writes to policy.json refused unconditionally (even with approved task)
       const policyWrite = parse(await write(".ucgf/policy.json", "approved"));
       assert.equal(policyWrite.status, "blocked");
-      assert.equal(policyWrite.error_code, "POLICY_WRITE_FORBIDDEN");
+      // Since the governance floor (gap 1), ScopeGuard refuses .ucgf/** before the
+      // explicit policy check runs; either refusal code is a correct block.
+      assert.ok(
+        ["POLICY_WRITE_FORBIDDEN", "SENSITIVE_PATH_BLOCKED"].includes(policyWrite.error_code ?? ""),
+        `unexpected error_code ${String(policyWrite.error_code)}`,
+      );
       assert.equal(fs.readFileSync(path.join(tmp, ".ucgf", "policy.json"), "utf8"), policyBefore);
 
       // #2: no task / draft / in_progress cannot authorize HIGH_RISK
@@ -386,8 +391,9 @@ test("issue #6: audit chain detects tail truncation and serializes concurrent pr
     assert.equal(truncated.valid, false);
     assert.equal(truncated.reason, "checkpoint_mismatch_tail_truncated_or_rewritten");
 
-    // Restore full log and corrupt the checkpoint: verifyChain rejects, and the
-    // next append rewrites the checkpoint atomically instead of silently failing.
+    // Restore full log and corrupt the checkpoint: verifyChain rejects. Since
+    // gap 3, an ordinary append no longer re-anchors a corrupt checkpoint (that
+    // was a self-heal bypass); only the explicit, logged reanchor() recovers.
     fs.writeFileSync(logPath, fullLog, "utf8");
     assert.equal(audit.verifyChain().valid, true);
     fs.writeFileSync(headPath, "{ broken checkpoint", "utf8");
@@ -399,11 +405,13 @@ test("issue #6: audit chain detects tail truncation and serializes concurrent pr
       project_id: "p1",
       git_sha: "abc",
       status: "ok",
-      summary: "recovered",
+      summary: "after-corrupt",
     });
+    assert.equal(audit.verifyChain().valid, false);
+    audit.reanchor({ project_id: "p1", git_sha: "abc", reason: "test recovery" });
     const recovered = audit.verifyChain();
     assert.equal(recovered.valid, true);
-    assert.equal(recovered.count, 21);
+    assert.equal(recovered.count, 22);
     assert.equal(recovered.checkpoint_verified, true);
 
     // A stale lock owned by a dead PID is reclaimed (#10)
