@@ -212,6 +212,28 @@ export class AuditLogger {
     }
   }
 
+  /**
+   * Appends one JSONL record, first adding a newline if the file does not end
+   * with one (e.g. after a manual truncation), so two records never share a line.
+   */
+  private appendRecord(entry: AuditEntry): void {
+    let prefix = "";
+    if (fs.existsSync(this.logPath)) {
+      const size = fs.statSync(this.logPath).size;
+      if (size > 0) {
+        const fd = fs.openSync(this.logPath, "r");
+        try {
+          const last = Buffer.alloc(1);
+          fs.readSync(fd, last, 0, 1, size - 1);
+          if (last[0] !== 0x0a) prefix = "\n";
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    }
+    fs.appendFileSync(this.logPath, `${prefix}${JSON.stringify(entry)}\n`, "utf8");
+  }
+
   /** Reads the current tail hash from disk (never cached across processes). */
   private readTailHash(): string {
     const last = this.readLastNonEmptyLine();
@@ -317,7 +339,7 @@ export class AuditLogger {
         prev_hash: prevHash,
         entry_hash,
       };
-      fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, "utf8");
+      this.appendRecord(entry);
       if (!anchored && !genesis) return entry;
       // Head checkpoint lets verifyChain detect tail truncation/rewrites of the
       // log file itself (an attacker able to rewrite BOTH files can still forge
@@ -369,7 +391,7 @@ export class AuditLogger {
         prev_hash: prevHash,
         entry_hash,
       };
-      fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, "utf8");
+      this.appendRecord(entry);
       this.writeCheckpointAtomic(links.count + 1, entry_hash, timestamp);
       return entry;
     });

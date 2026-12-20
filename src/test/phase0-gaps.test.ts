@@ -143,6 +143,9 @@ test("gap 2: guard blocks abbreviated --no-verify, git hook deletion, and cd int
       "mv .git/hooks/pre-commit /tmp/x",
       // changing directory into a protected dir, then a relative path
       "cd .claude && rm settings.json",
+      "cd .claude/. && rm settings.json",
+      "cd .claude/./ && rm settings.json",
+      "cd .claude\\. && del settings.json",
       "cd .ucgf && rm audit/audit-head.json",
       "pushd .knowns; rm tasks/a.md",
       "cd .git/hooks && rm pre-commit",
@@ -176,8 +179,8 @@ test("gap 3: truncating the audit log and deleting audit-head.json is not report
     const headPath = path.join(tmp, ".ucgf", "audit", "audit-head.json");
     const lines = fs.readFileSync(logPath, "utf8").trim().split(/\r?\n/);
 
-    // Tail truncation + checkpoint deletion.
-    fs.writeFileSync(logPath, lines.slice(0, 2).join("\n") + "\n", "utf8");
+    // Tail truncation (no trailing newline, as a manual edit leaves it) + checkpoint deletion.
+    fs.writeFileSync(logPath, lines.slice(0, 2).join("\n"), "utf8");
     fs.rmSync(headPath);
     const res = audit.verifyChain();
     assert.equal(res.valid, false);

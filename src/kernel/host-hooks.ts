@@ -26,11 +26,11 @@ const SENSITIVE_RE = [
 ];
 
 // Gap 2 (post-#17): a protected directory used as an operand by itself
-// ("cd .claude", "pushd .knowns", "rm -rf .ucgf/") lets the next command use a
+// ("cd .claude", "cd .claude/.", "pushd .knowns", "rm -rf .ucgf/") lets the next command use a
 // relative path that no file pattern above can see. Paths inside these dirs are
 // still judged by SENSITIVE_RE, so ".knowns/decisions/x.md" stays usable.
 const PROTECTED_DIR_OPERAND_RE =
-  /(^|[\\\\/\\s"'=;&|(<>])\\.(git|ucgf|knowns|claude|codex|cursor)[\\\\/]?(?=[\\s"';&|)<>]|$)/i;
+  /(^|[\\\\/\\s"'=;&|(<>])\\.(git|ucgf|knowns|claude|codex|cursor)(?:[\\\\/]+\\.?)*(?=[\\s"';&|)<>]|$)/i;
 
 // git accepts any unambiguous prefix of a long option, so "--no-veri" is
 // --no-verify. "--no-ver" is ambiguous today (--no-verbose) but blocked too.
