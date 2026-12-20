@@ -56,12 +56,25 @@ function isSensitivePath(value) {
   return false;
 }
 
+function resolvePathWithRealAncestor(targetPath) {
+  let checkTarget = targetPath;
+  const missing = [];
+  while (!fs.existsSync(checkTarget)) {
+    const parent = path.dirname(checkTarget);
+    if (parent === checkTarget) break;
+    missing.unshift(path.basename(checkTarget));
+    checkTarget = parent;
+  }
+  const realBase = fs.existsSync(checkTarget) ? fs.realpathSync(checkTarget) : checkTarget;
+  return path.join(realBase, ...missing);
+}
+
 function isSensitiveShellToken(token) {
   let candidate = token;
   const eq = candidate.lastIndexOf("=");
   if (eq !== -1 && candidate.slice(0, eq).startsWith("-")) candidate = candidate.slice(eq + 1);
   candidate = candidate.replace(/\\\\/g, "/");
-  const abs = path.resolve(root, candidate);
+  const abs = resolvePathWithRealAncestor(path.resolve(root, candidate));
   const rel = path.relative(root, abs);
   const outside =
     rel === ".." ||
@@ -147,15 +160,7 @@ for (const candidate of candidates) {
     process.exit(2);
   }
   let checkTarget = path.resolve(root, normalized);
-  const missing = [];
-  while (!fs.existsSync(checkTarget)) {
-    const parent = path.dirname(checkTarget);
-    if (parent === checkTarget) break;
-    missing.unshift(path.basename(checkTarget));
-    checkTarget = parent;
-  }
-  const realBase = fs.existsSync(checkTarget) ? fs.realpathSync(checkTarget) : checkTarget;
-  const resolved = path.join(realBase, ...missing);
+  const resolved = resolvePathWithRealAncestor(checkTarget);
   const rel = path.relative(root, resolved);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     console.error(\`[ucgf-guard] BLOCKED path outside workspace: \${normalized}\`);
