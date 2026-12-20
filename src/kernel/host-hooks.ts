@@ -7,30 +7,56 @@ const GUARD_SCRIPT_SOURCE = `#!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
 
-const SENSITIVE_RE = [
-  /(^|[\\\\/\\s"'=])\\.env(\\.|\\s|"|'|$)/i,
-  /\\.pem(\\s|"|'|$)/i,
-  /\\.key(\\s|"|'|$)/i,
-  /\\.p12(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])\\.ssh([\\\\/\\s"']|$)/i,
-  // Gap 2 (post-#17): files INSIDE .git/hooks (e.g. .git/hooks/pre-commit) must match too.
-  /(^|[\\\\/\\s"'=])\\.git[\\\\/](config|hooks|HEAD)([\\\\/\\s"']|$)/i,
-  // Governance-protected paths: an agent must not disable or rewrite its own guard/policy.
-  /(^|[\\\\/\\s"'=])\\.claude[\\\\/]settings(\\.local)?\\.json(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])\\.codex[\\\\/](hooks\\.json|config\\.toml)(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])\\.ucgf[\\\\/](policy\\.json|hooks|audit|backups)/i,
-  /(^|[\\\\/\\s"'=])\\.knowns[\\\\/]tasks([\\\\/\\s"']|$)/i,
-  /(^|[\\\\/\\s"'=])\\.mcp\\.json(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])\\.cursor[\\\\/]mcp\\.json(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])opencode\\.jsonc?(\\s|"|'|$)/i,
-];
+const PROTECTED_DIRS = new Set([
+  ".git",
+  ".ucgf",
+  ".claude",
+  ".codex",
+  ".cursor",
+  ".github",
+]);
 
-// Gap 2 (post-#17): a protected directory used as an operand by itself
-// ("cd .claude", "cd .claude/.", "pushd .knowns", "rm -rf .ucgf/") lets the next command use a
-// relative path that no file pattern above can see. Paths inside these dirs are
-// still judged by SENSITIVE_RE, so ".knowns/decisions/x.md" stays usable.
-const PROTECTED_DIR_OPERAND_RE =
-  /(^|[\\\\/\\s"'=;&|(<>])\\.(git|ucgf|knowns|claude|codex|cursor)(?:[\\\\/]+\\.?)*(?=[\\s"';&|)<>]|$)/i;
+function normalizedSegments(value) {
+  let text = value;
+  const eq = text.lastIndexOf("=");
+  if (eq !== -1 && text.slice(0, eq).startsWith("-")) text = text.slice(eq + 1);
+  text = text.replace(/\\\\/g, "/");
+  const segments = [];
+  for (const part of text.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      segments.pop();
+      continue;
+    }
+    segments.push(part.toLowerCase());
+  }
+  return segments;
+}
+
+function isSensitivePath(value) {
+  const segments = normalizedSegments(value);
+  if (segments.length === 0) return false;
+  if (segments.some((part) => PROTECTED_DIRS.has(part) || part === ".ssh")) return true;
+  if (segments.length === 1 && segments[0] === ".knowns") return true;
+  for (let i = 0; i + 1 < segments.length; i++) {
+    if (segments[i] === ".knowns" && segments[i + 1] === "tasks") return true;
+  }
+  const base = segments[segments.length - 1] ?? "";
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (base.endsWith(".pem") || base.endsWith(".key") || base.endsWith(".p12")) return true;
+  if (
+    base === ".mcp.json" ||
+    base === "opencode.json" ||
+    base === "opencode.jsonc" ||
+    base === "agents.md" ||
+    base === "claude.md"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const SHELL_TOKEN_RE = /[^\\s"'\\x60;&|()<>=]+/g;
 
 // git accepts any unambiguous prefix of a long option, so "--no-veri" is
 // --no-verify. "--no-ver" is ambiguous today (--no-verbose) but blocked too.
@@ -79,24 +105,23 @@ if (commandStr) {
   // match against both the raw command (keeps Windows "\\" separators) and a
   // copy with quotes, backticks and backslashes removed.
   const splicedCommand = commandStr.replace(/["'\\\\\`]/g, "");
-  const commandViews = [commandStr, splicedCommand];
+  const commandViews = [commandStr, normalizedCommand, splicedCommand];
   if (
-    NO_VERIFY_RE.test(normalizedCommand) ||
-    /\\bgit\\b[^\\n]*\\bcommit\\b[^\\n]*\\s-[A-Za-z]*n[A-Za-z]*(?=\\s|$)/i.test(normalizedCommand) ||
-    /\\bcore\\.hooksPath\\b/i.test(normalizedCommand)
+    commandViews.some(
+      (view) =>
+        NO_VERIFY_RE.test(view) ||
+        /\\bgit\\b[^\\n]*\\bcommit\\b[^\\n]*\\s-[A-Za-z]*n[A-Za-z]*(?=$|[\\s"'\\x60;&|()<>=:])/i.test(view) ||
+        /\\bcore\\.hooksPath\\b/i.test(view) ||
+        /\\b(?:ucgf\\b|node\\b|dist[\\\\/]cli[\\\\/]index\\.js\\b)[^\\n;&|]*\\baudit\\s+reanchor\\b/i.test(view),
+    )
   ) {
-    console.error("[ucgf-guard] BLOCKED hook bypass attempt in shell command");
+    console.error("[ucgf-guard] BLOCKED hook or audit recovery bypass attempt in shell command");
     process.exit(2);
   }
-  if (commandViews.some((view) => PROTECTED_DIR_OPERAND_RE.test(view))) {
-    console.error(\`[ucgf-guard] BLOCKED shell operand is a protected directory: \${commandStr.slice(0, 120)}\`);
+  const commandTokens = commandViews.flatMap((view) => view.match(SHELL_TOKEN_RE) ?? []);
+  if (commandTokens.some((token) => isSensitivePath(token))) {
+    console.error(\`[ucgf-guard] BLOCKED sensitive or protected path in shell command: \${commandStr.slice(0, 120)}\`);
     process.exit(2);
-  }
-  for (const re of SENSITIVE_RE) {
-    if (commandViews.some((view) => re.test(view))) {
-      console.error(\`[ucgf-guard] BLOCKED sensitive path reference in shell command: \${commandStr.slice(0, 120)}\`);
-      process.exit(2);
-    }
   }
 }
 
@@ -106,11 +131,9 @@ for (const candidate of candidates) {
     console.error("[ucgf-guard] BLOCKED null-byte path");
     process.exit(2);
   }
-  for (const re of SENSITIVE_RE) {
-    if (re.test(normalized)) {
-      console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
-      process.exit(2);
-    }
+  if (isSensitivePath(normalized)) {
+    console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
+    process.exit(2);
   }
   let checkTarget = path.resolve(root, normalized);
   const missing = [];

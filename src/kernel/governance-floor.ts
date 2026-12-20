@@ -17,6 +17,8 @@ export const GOVERNANCE_FLOOR_PATHS: readonly string[] = Object.freeze([
   ".mcp.json",
   "opencode.json",
   "opencode.jsonc",
+  "AGENTS.md",
+  "CLAUDE.md",
 ]);
 
 /** Floor entries the given policy does not list verbatim (informational only). */

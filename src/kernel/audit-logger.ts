@@ -358,6 +358,9 @@ export class AuditLogger {
    * `ucgf audit reanchor --reason ...`, never for an agent tool surface.
    */
   public reanchor(params: { project_id: string; git_sha: string | null; reason: string }): AuditEntry {
+    if (!params.reason || !params.reason.trim()) {
+      throw new Error("Refusing to re-anchor: --reason must be a non-empty string.");
+    }
     return this.withLock(() => {
       const links = this.verifyLinks();
       if (!links.valid) {

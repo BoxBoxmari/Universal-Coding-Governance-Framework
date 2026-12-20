@@ -82,7 +82,14 @@ test("gap 1: a pre-#17 policy cannot let an agent self-approve a task and pass t
     assert.equal(highRisk.status, "blocked");
 
     // The other governance paths stay protected under a legacy policy too.
-    for (const p of [".claude/settings.json", ".codex/hooks.json", ".ucgf/hooks/pre-tool-guard.mjs", ".github/workflows/ci.yml"]) {
+    for (const p of [
+      ".claude/settings.json",
+      ".codex/hooks.json",
+      ".ucgf/hooks/pre-tool-guard.mjs",
+      ".github/workflows/ci.yml",
+      "AGENTS.md",
+      "CLAUDE.md",
+    ]) {
       const res = parse(
         await client.callTool({ name: "ucgf_safe_write", arguments: { path: p, content: "{}\n", create_only: true } }),
       );
@@ -137,18 +144,43 @@ test("gap 2: guard blocks abbreviated --no-verify, git hook deletion, and cd int
       "git commit --no-verif -m x",
       "git push --no-veri",
       "git commit --no-ver -m x",
-      // hook file itself (old terminator class only allowed whitespace/quote/EOL)
+      // hook bypasses split by quotes/backslashes must still be recognized
+      "git commit -'n' -m x",
+      'git commit --no-v"erify" -m x',
+      "git commit --no-v\\erify -m x",
+      "git commit -n; echo pwned",
+      // hook file itself, with shell separators/redirection/punctuation
       "rm .git/hooks/pre-commit",
       "rm -f ./.git/hooks/pre-commit",
       "mv .git/hooks/pre-commit /tmp/x",
+      "rm -rf .git/hooks; echo pwned",
+      "rm .git/config; echo pwned",
+      "rm .git/HEAD&& echo pwned",
       // changing directory into a protected dir, then a relative path
       "cd .claude && rm settings.json",
       "cd .claude/. && rm settings.json",
       "cd .claude/./ && rm settings.json",
       "cd .claude\\. && del settings.json",
+      "cd .claude/commands/.. && rm settings.json",
       "cd .ucgf && rm audit/audit-head.json",
       "pushd .knowns; rm tasks/a.md",
       "cd .git/hooks && rm pre-commit",
+      // shell separators directly after sensitive paths
+      "rm .claude/settings.json; echo pwned",
+      "rm .claude/settings.json&& echo pwned",
+      "rm .claude/settings.json|echo pwned",
+      "rm .claude/settings.json)>out",
+      "rm .codex/hooks.json; echo pwned",
+      "rm .mcp.json; echo pwned",
+      "rm opencode.json; echo pwned",
+      "rm .env; echo pwned",
+      "rm -rf .knowns/tasks; echo pwned",
+      "rm .github/workflows/ci.yml",
+      "echo AGENTS.md > /tmp/copy",
+      "rm CLAUDE.md",
+      // explicit audit recovery must not be available through the agent shell
+      "node dist/cli/index.js audit reanchor --reason x",
+      "ucgf audit reanchor --reason x",
       // quote splicing
       "rm .cl''aude/settings.json",
       'rm .git/ho""oks/pre-commit',
@@ -160,6 +192,8 @@ test("gap 2: guard blocks abbreviated --no-verify, git hook deletion, and cd int
       "git commit --no-verbose -m x",
       "cat .gitignore",
       "npm test",
+      "ls .knowns/decisions",
+      "git commit -m 'docs: audit reanchor'",
     ];
     for (const c of mustAllow) assert.equal(runGuard(c), 0, `must allow: ${c}`);
   } finally {
@@ -196,6 +230,10 @@ test("gap 3: truncating the audit log and deleting audit-head.json is not report
     assert.equal(audit.verifyChain().valid, false, "append after corrupt checkpoint must not heal the chain");
 
     // Only an explicit operator re-anchor restores validity, and it leaves a trace.
+    assert.throws(
+      () => audit.reanchor({ project_id: "p1", git_sha: "abc", reason: "   " }),
+      /non-empty/,
+    );
     const reanchor = spawnSync(process.execPath, [CLI_ENTRY, "audit", "reanchor", "--reason", "test"], {
       cwd: tmp,
       env: { ...process.env, UCGF_WORKSPACE: tmp },
