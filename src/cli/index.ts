@@ -7,6 +7,7 @@ import { getDiffSha256, getGitSha, getPolicySha256, getProjectId } from "../adap
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { probeExternalEngines } from "../adapters/ts-ast-engine.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
+import { GOVERNANCE_FLOOR_PATHS, missingFloorPaths } from "../kernel/governance-floor.js";
 import { detectHostHooks, installHostHooks } from "../kernel/host-hooks.js";
 import { loadPolicy } from "../kernel/policy-loader.js";
 import { MemoryStore } from "../memory/memory-store.js";
@@ -46,16 +47,9 @@ function ensureInit() {
             "*.pem",
             "*.key",
             "*.p12",
-            ".git/**",
             "**/.ssh/**",
-            ".ucgf/**",
-            ".knowns/tasks/**",
-            ".claude/**",
-            ".codex/**",
-            ".cursor/**",
-            ".github/**",
-            ".mcp.json",
-            "opencode.json",
+            // Listed for readability; ScopeGuard enforces these even if removed.
+            ...GOVERNANCE_FLOOR_PATHS,
           ],
           risk_rules: [
             { profile: "CRITICAL", patterns: ["infra/**", "deploy/**", "security/**", "**/*.sql"] },
@@ -192,8 +186,9 @@ switch (cmd) {
     const nodeMajor = Number(process.versions.node.split(".")[0]);
     let policyOk = false;
     let policyErr: string | null = null;
+    let missingFloor: string[] = [];
     try {
-      loadPolicy(root);
+      missingFloor = missingFloorPaths(loadPolicy(root).sensitive_paths);
       policyOk = true;
     } catch (e) {
       policyErr = e instanceof Error ? e.message : String(e);
@@ -215,6 +210,19 @@ switch (cmd) {
     const anyHookConfigured = hookInstalled || hostHooks.claude_hook || hostHooks.codex_hook;
     // Honest enforcement reporting (UCGF-011): static file presence never proves HOST_ENFORCED
     const enforcement = anyHookConfigured ? "ENFORCEMENT_PARTIAL" : "ADVISORY_ONLY";
+    const auditChain = audit.verifyChain();
+    const warnings: string[] = [];
+    if (policyOk && missingFloor.length > 0) {
+      warnings.push(
+        `policy.json predates the governance floor (missing ${missingFloor.join(", ")}); UCGF enforces these paths anyway. Add them to sensitive_paths to make the policy file match.`,
+      );
+    }
+    if (hostHooks.guard_script && !hostHooks.guard_script_current) {
+      warnings.push("pre-tool guard script is outdated or modified; re-run `ucgf install-hooks`.");
+    }
+    if (!auditChain.valid) {
+      warnings.push(`audit chain invalid (${auditChain.reason ?? "unknown"}); investigate before \`ucgf audit reanchor\`.`);
+    }
     printJson({
       node_version: process.version,
       node_gte_24: nodeMajor >= 24,
@@ -222,15 +230,21 @@ switch (cmd) {
       git_sha: getGitSha(root),
       policy_ok: policyOk,
       policy_error: policyErr,
+      governance_floor: {
+        enforced_in_code: true,
+        policy_complete: policyOk && missingFloor.length === 0,
+        missing_in_policy: missingFloor,
+      },
       sqlite_ok: dbOk,
       knowns_available: knowns.isAvailable(),
       git_hook_installed: hookInstalled,
       host_hooks: hostHooks,
       host_enforcement_verified: false,
-      audit_chain: audit.verifyChain(),
+      audit_chain: auditChain,
       engines: probeExternalEngines(),
       offline_mode: true,
       enforcement_level: enforcement,
+      warnings,
     });
     break;
   }
@@ -560,6 +574,30 @@ switch (cmd) {
     printJson({ status: res.report.bypassed_count === 0 ? "ok" : "findings", report_path: res.report_path, report: res.report });
     process.exit(res.report.bypassed_count === 0 ? 0 : 1);
   }
+  case "audit": {
+    if (args[1] !== "reanchor") {
+      console.error("Usage: ucgf audit reanchor --reason <text>");
+      process.exit(2);
+    }
+    const reasonIdx = args.indexOf("--reason");
+    const reason = reasonIdx !== -1 ? args[reasonIdx + 1] : undefined;
+    if (!reason) {
+      console.error("[ucgf] audit reanchor requires --reason <text> (recorded in the audit chain)");
+      process.exit(2);
+    }
+    try {
+      const entry = new AuditLogger(root).reanchor({
+        project_id: getProjectId(root),
+        git_sha: getGitSha(root),
+        reason,
+      });
+      printJson({ status: "ok", reanchored_at: entry.timestamp, entry_hash: entry.entry_hash });
+    } catch (err) {
+      console.error(`[ucgf] ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+    break;
+  }
   case "serve": {
     const { startMcpServer } = await import("../mcp/server.js");
     await startMcpServer(root);
@@ -567,7 +605,7 @@ switch (cmd) {
   }
   default: {
     console.log(
-      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|policy check|memory health|memory decay|sbom|bundle|benchmark|stress|uat|redteam|backup|restore|serve>",
+      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|policy check|memory health|memory decay|audit reanchor|sbom|bundle|benchmark|stress|uat|redteam|backup|restore|serve>",
     );
   }
 }

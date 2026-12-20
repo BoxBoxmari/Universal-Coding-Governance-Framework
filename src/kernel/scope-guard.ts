@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { withGovernanceFloor } from "./governance-floor.js";
 
 export class ScopeViolationError extends Error {
   constructor(message: string, public readonly code: string) {
@@ -47,12 +48,14 @@ export function matchGlobCaseInsensitive(relPath: string, pattern: string): bool
 
 export class ScopeGuard {
   private readonly rootReal: string;
+  private readonly sensitivePatterns: string[];
 
-  constructor(
-    workspaceRoot: string,
-    private readonly sensitivePatterns: string[],
-  ) {
+  constructor(workspaceRoot: string, sensitivePatterns: string[]) {
     this.rootReal = fs.realpathSync(path.resolve(workspaceRoot));
+    // Gap 1 (post-#17): a policy written before the governance paths were added
+    // must not leave task approvals, hook configs or audit state writable. The
+    // floor is enforced in code; policy.json can only extend it.
+    this.sensitivePatterns = withGovernanceFloor(sensitivePatterns);
   }
 
   public assertSafePath(inputPath: string): { absPath: string; relPath: string } {

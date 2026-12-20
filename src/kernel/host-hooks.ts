@@ -7,22 +7,114 @@ const GUARD_SCRIPT_SOURCE = `#!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
 
-const SENSITIVE_RE = [
-  /(^|[\\\\/\\s"'=])\\.env(\\.|\\s|"|'|$)/i,
-  /\\.pem(\\s|"|'|$)/i,
-  /\\.key(\\s|"|'|$)/i,
-  /\\.p12(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])\\.ssh([\\\\/\\s"']|$)/i,
-  /(^|[\\\\/\\s"'=])\\.git[\\\\/](config|hooks|HEAD)(\\s|"|'|$)/i,
-  // Governance-protected paths: an agent must not disable or rewrite its own guard/policy.
-  /(^|[\\\\/\\s"'=])\\.claude[\\\\/]settings(\\.local)?\\.json(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])\\.codex[\\\\/](hooks\\.json|config\\.toml)(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])\\.ucgf[\\\\/](policy\\.json|hooks|audit|backups)/i,
-  /(^|[\\\\/\\s"'=])\\.knowns[\\\\/]tasks[\\\\/]/i,
-  /(^|[\\\\/\\s"'=])\\.mcp\\.json(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])\\.cursor[\\\\/]mcp\\.json(\\s|"|'|$)/i,
-  /(^|[\\\\/\\s"'=])opencode\\.jsonc?(\\s|"|'|$)/i,
-];
+const PROTECTED_DIRS = new Set([
+  ".git",
+  ".ucgf",
+  ".claude",
+  ".codex",
+  ".cursor",
+  ".github",
+]);
+
+function normalizedSegments(value) {
+  let text = value;
+  const eq = text.lastIndexOf("=");
+  if (eq !== -1 && text.slice(0, eq).startsWith("-")) text = text.slice(eq + 1);
+  text = text.replace(/\\\\/g, "/");
+  const segments = [];
+  for (const part of text.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      segments.pop();
+      continue;
+    }
+    segments.push(part.toLowerCase());
+  }
+  return segments;
+}
+
+function isSensitivePath(value) {
+  const segments = normalizedSegments(value);
+  if (segments.length === 0) return false;
+  if (segments.some((part) => PROTECTED_DIRS.has(part) || part === ".ssh")) return true;
+  if (segments.length === 1 && segments[0] === ".knowns") return true;
+  for (let i = 0; i + 1 < segments.length; i++) {
+    if (segments[i] === ".knowns" && segments[i + 1] === "tasks") return true;
+  }
+  const base = segments[segments.length - 1] ?? "";
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (base.endsWith(".pem") || base.endsWith(".key") || base.endsWith(".p12")) return true;
+  if (
+    base === ".mcp.json" ||
+    base === "opencode.json" ||
+    base === "opencode.jsonc" ||
+    base === "agents.md" ||
+    base === "claude.md"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function relativeIfInside(base, abs) {
+  const rel = path.relative(base, abs);
+  if (rel === "") return "";
+  if (
+    rel === ".." ||
+    rel.startsWith(".." + path.sep) ||
+    rel.startsWith("../") ||
+    path.isAbsolute(rel)
+  ) {
+    return null;
+  }
+  return rel;
+}
+
+function submittedWorkspacePath(inputPath) {
+  const rawAbs = path.resolve(root, inputPath);
+  for (const base of [root, workspaceAlias]) {
+    const rel = relativeIfInside(base, rawAbs);
+    if (rel !== null) return rel;
+  }
+  return null;
+}
+
+function resolvePathWithRealAncestor(targetPath) {
+  let checkTarget = targetPath;
+  const missing = [];
+  while (!fs.existsSync(checkTarget)) {
+    const parent = path.dirname(checkTarget);
+    if (parent === checkTarget) break;
+    missing.unshift(path.basename(checkTarget));
+    checkTarget = parent;
+  }
+  const realBase = fs.existsSync(checkTarget) ? fs.realpathSync(checkTarget) : checkTarget;
+  return path.join(realBase, ...missing);
+}
+
+function isSensitiveShellToken(token) {
+  let candidate = token;
+  const eq = candidate.lastIndexOf("=");
+  if (eq !== -1 && candidate.slice(0, eq).startsWith("-")) candidate = candidate.slice(eq + 1);
+  candidate = candidate.replace(/\\\\/g, "/");
+  const rawAbs = path.resolve(root, candidate);
+  const submitted = submittedWorkspacePath(candidate);
+  if (submitted !== null && isSensitivePath(submitted.replace(/\\\\/g, "/"))) return true;
+  const abs = resolvePathWithRealAncestor(rawAbs);
+  const rel = path.relative(root, abs);
+  const outside =
+    rel === ".." ||
+    rel.startsWith(".." + path.sep) ||
+    rel.startsWith("../") ||
+    path.isAbsolute(rel);
+  return isSensitivePath(outside ? abs.replace(/\\\\/g, "/") : rel.replace(/\\\\/g, "/"));
+}
+
+const SHELL_TOKEN_RE = /[^\\s"'\\x60;&|()<>=]+/g;
+
+// git accepts any unambiguous prefix of a long option, so "--no-veri" is
+// --no-verify. "--no-ver" is ambiguous today (--no-verbose) but blocked too.
+const NO_VERIFY_RE = /--no-ver(?:i|if|ify)?(?![\\w-])/i;
 
 function collectPaths(obj, acc = []) {
   if (!obj || typeof obj !== "object") return acc;
@@ -47,7 +139,8 @@ try {
   process.exit(2);
 }
 
-const root = fs.realpathSync(path.resolve(process.env.UCGF_WORKSPACE || process.cwd()));
+const workspaceAlias = path.resolve(process.env.UCGF_WORKSPACE || process.cwd());
+const root = fs.realpathSync(workspaceAlias);
 const toolInput = payload.tool_input ?? payload.input ?? payload;
 const candidates = collectPaths(toolInput);
 
@@ -63,19 +156,27 @@ if (commandStr) {
   // issue #7: cover --no-verify, its short form 'git commit -n' (including quoted
   // arguments such as '-n'), and hooksPath overrides.
   const normalizedCommand = commandStr.replace(/["']/g, " ");
+  // Shell quoting/escaping can split a name (.cl''aude, .git/ho""oks, .cl\\aude);
+  // match against both the raw command (keeps Windows "\\" separators) and a
+  // copy with quotes, backticks and backslashes removed.
+  const splicedCommand = commandStr.replace(/["'\\\\\`]/g, "");
+  const commandViews = [commandStr, normalizedCommand, splicedCommand];
   if (
-    /--no-verify\\b/i.test(normalizedCommand) ||
-    /\\bgit\\b[^\\n]*\\bcommit\\b[^\\n]*\\s-[A-Za-z]*n[A-Za-z]*(?=\\s|$)/i.test(normalizedCommand) ||
-    /\\bcore\\.hooksPath\\b/i.test(normalizedCommand)
+    commandViews.some(
+      (view) =>
+        NO_VERIFY_RE.test(view) ||
+        /\\bgit\\b[^\\n]*\\bcommit\\b[^\\n]*\\s-[A-Za-z]*n[A-Za-z]*(?=$|[\\s"'\\x60;&|()<>=:])/i.test(view) ||
+        /\\bcore\\.hooksPath\\b/i.test(view) ||
+        /\\b(?:ucgf\\b|node\\b|dist[\\\\/]cli[\\\\/]index\\.js\\b)[^\\n;&|]*\\baudit\\s+reanchor\\b/i.test(view),
+    )
   ) {
-    console.error("[ucgf-guard] BLOCKED hook bypass attempt in shell command");
+    console.error("[ucgf-guard] BLOCKED hook or audit recovery bypass attempt in shell command");
     process.exit(2);
   }
-  for (const re of SENSITIVE_RE) {
-    if (re.test(commandStr)) {
-      console.error(\`[ucgf-guard] BLOCKED sensitive path reference in shell command: \${commandStr.slice(0, 120)}\`);
-      process.exit(2);
-    }
+  const commandTokens = commandViews.flatMap((view) => view.match(SHELL_TOKEN_RE) ?? []);
+  if (commandTokens.some((token) => isSensitiveShellToken(token))) {
+    console.error(\`[ucgf-guard] BLOCKED sensitive or protected path in shell command: \${commandStr.slice(0, 120)}\`);
+    process.exit(2);
   }
 }
 
@@ -85,25 +186,20 @@ for (const candidate of candidates) {
     console.error("[ucgf-guard] BLOCKED null-byte path");
     process.exit(2);
   }
-  for (const re of SENSITIVE_RE) {
-    if (re.test(normalized)) {
-      console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
-      process.exit(2);
-    }
+  const rawAbs = path.resolve(root, normalized);
+  const submitted = submittedWorkspacePath(normalized);
+  if (submitted !== null && isSensitivePath(submitted.replace(/\\\\/g, "/"))) {
+    console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
+    process.exit(2);
   }
-  let checkTarget = path.resolve(root, normalized);
-  const missing = [];
-  while (!fs.existsSync(checkTarget)) {
-    const parent = path.dirname(checkTarget);
-    if (parent === checkTarget) break;
-    missing.unshift(path.basename(checkTarget));
-    checkTarget = parent;
-  }
-  const realBase = fs.existsSync(checkTarget) ? fs.realpathSync(checkTarget) : checkTarget;
-  const resolved = path.join(realBase, ...missing);
+  const resolved = resolvePathWithRealAncestor(rawAbs);
   const rel = path.relative(root, resolved);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     console.error(\`[ucgf-guard] BLOCKED path outside workspace: \${normalized}\`);
+    process.exit(2);
+  }
+  if (isSensitivePath(rel.replace(/\\\\/g, "/"))) {
+    console.error(\`[ucgf-guard] BLOCKED sensitive path: \${normalized}\`);
     process.exit(2);
   }
 }
@@ -246,10 +342,15 @@ export function installHostHooks(
 
 export function detectHostHooks(workspaceRoot: string): {
   guard_script: boolean;
+  guard_script_current: boolean;
   claude_hook: boolean;
   codex_hook: boolean;
 } {
-  const guardScript = fs.existsSync(path.join(workspaceRoot, ".ucgf", "hooks", "pre-tool-guard.mjs"));
+  const guardPath = path.join(workspaceRoot, ".ucgf", "hooks", "pre-tool-guard.mjs");
+  const guardScript = fs.existsSync(guardPath);
+  // Gap 1 (post-#17): the guard is a generated file; a repo that ran
+  // install-hooks before a guard fix keeps the old, weaker script forever.
+  const guardScriptCurrent = guardScript && fs.readFileSync(guardPath, "utf8") === GUARD_SCRIPT_SOURCE;
   const claudePath = path.join(workspaceRoot, ".claude", "settings.json");
   const claudeHook =
     fs.existsSync(claudePath) &&
@@ -258,5 +359,10 @@ export function detectHostHooks(workspaceRoot: string): {
   const codexHook =
     fs.existsSync(codexPath) &&
     fs.readFileSync(codexPath, "utf8").includes("pre-tool-guard.mjs");
-  return { guard_script: guardScript, claude_hook: claudeHook, codex_hook: codexHook };
+  return {
+    guard_script: guardScript,
+    guard_script_current: guardScriptCurrent,
+    claude_hook: claudeHook,
+    codex_hook: codexHook,
+  };
 }
