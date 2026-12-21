@@ -5,6 +5,7 @@ import path from "node:path";
 import type { PolicyConfig, RiskProfile, Verdict } from "../contracts/types.js";
 import { getChangedFilesResult, getDiffSha256, getGitSha, getPolicySha256 } from "../adapters/git-utils.js";
 import { classifyFiles, isRiskProfile, resolveRiskProfile } from "../kernel/risk-classifier.js";
+import { localEnforcementFor, type LocalEnforcement } from "../kernel/trust-boundary.js";
 
 export interface CheckExecutionResult {
   name: string;
@@ -20,6 +21,12 @@ export interface VerifyGateResult {
   evidence_id: string;
   verdict: Verdict;
   risk_profile: RiskProfile;
+  /**
+   * Roadmap #16: `advisory-local` for HIGH_RISK/CRITICAL. A local verdict for
+   * those profiles is never sufficient on its own; it needs re-verification
+   * by a trust anchor the agent cannot reach.
+   */
+  enforcement: LocalEnforcement;
   diff_sha256_before: string;
   diff_sha256_after: string;
   results: CheckExecutionResult[];
@@ -167,6 +174,7 @@ export function runVerifyGate(params: {
     evidence_id: evidenceId,
     verdict,
     risk_profile: effectiveProfile,
+    enforcement: localEnforcementFor(effectiveProfile),
     diff_sha256_before: diffBefore,
     diff_sha256_after: diffAfter,
     results,
