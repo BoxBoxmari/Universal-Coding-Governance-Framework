@@ -7,6 +7,7 @@ import { getDiffSha256, getGitSha, getPolicySha256, getProjectId } from "../adap
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { probeExternalEngines } from "../adapters/ts-ast-engine.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
+import { ADVISORY_LOCAL_NOTE, ADVISORY_LOCAL_PROFILES } from "../kernel/trust-boundary.js";
 import { GOVERNANCE_FLOOR_PATHS, missingFloorPaths } from "../kernel/governance-floor.js";
 import { detectHostHooks, installHostHooks } from "../kernel/host-hooks.js";
 import { loadPolicy } from "../kernel/policy-loader.js";
@@ -187,8 +188,17 @@ switch (cmd) {
     let policyOk = false;
     let policyErr: string | null = null;
     let missingFloor: string[] = [];
+    let advisoryLocalProfiles: string[] = [];
     try {
-      missingFloor = missingFloorPaths(loadPolicy(root).sensitive_paths);
+      const loaded = loadPolicy(root);
+      missingFloor = missingFloorPaths(loaded.sensitive_paths);
+      advisoryLocalProfiles = [
+        ...new Set(
+          loaded.risk_rules
+            .map((r) => r.profile)
+            .filter((p) => ADVISORY_LOCAL_PROFILES.includes(p)),
+        ),
+      ];
       policyOk = true;
     } catch (e) {
       policyErr = e instanceof Error ? e.message : String(e);
@@ -220,6 +230,9 @@ switch (cmd) {
     if (hostHooks.guard_script && !hostHooks.guard_script_current) {
       warnings.push("pre-tool guard script is outdated or modified; re-run `ucgf install-hooks`.");
     }
+    if (advisoryLocalProfiles.length > 0) {
+      warnings.push(ADVISORY_LOCAL_NOTE);
+    }
     if (!auditChain.valid) {
       warnings.push(`audit chain invalid (${auditChain.reason ?? "unknown"}); investigate before \`ucgf audit reanchor\`.`);
     }
@@ -240,6 +253,11 @@ switch (cmd) {
       git_hook_installed: hookInstalled,
       host_hooks: hostHooks,
       host_enforcement_verified: false,
+      // Roadmap #16: profiles whose local verdicts need re-verification
+      // outside the workspace before they count as approval.
+      trust_boundary: {
+        advisory_local_profiles: advisoryLocalProfiles,
+      },
       audit_chain: auditChain,
       engines: probeExternalEngines(),
       offline_mode: true,

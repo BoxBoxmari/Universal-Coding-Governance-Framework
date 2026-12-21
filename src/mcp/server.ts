@@ -16,6 +16,7 @@ import { getDiffSha256, getGitSha, getPolicySha256, getProjectId, redactSecrets 
 import { KnownsAdapter } from "../adapters/knowns-adapter.js";
 import { MyPiAdapter } from "../adapters/my-pi-adapter.js";
 import { AuditLogger } from "../kernel/audit-logger.js";
+import { localEnforcementFor } from "../kernel/trust-boundary.js";
 import { loadPolicy } from "../kernel/policy-loader.js";
 import { classifyFiles } from "../kernel/risk-classifier.js";
 import { ScopeGuard } from "../kernel/scope-guard.js";
@@ -353,7 +354,7 @@ export function createUcgfServer(workspaceRootInput?: string): {
             git_sha: gitSha,
             status: "ok",
             sources: ["my-pi:guarded-write"],
-            data: { ...res, risk_profile: riskProfile },
+            data: { ...res, risk_profile: riskProfile, enforcement: localEnforcementFor(riskProfile) },
           }),
         );
       } catch (err: unknown) {
