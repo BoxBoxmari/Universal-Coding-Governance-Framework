@@ -17,6 +17,6 @@
 /package-lock.json  @BoxBoxmari
 
 # Tier 1 (required by roadmap #16, Phase 1): CI definitions, composite actions,
-# Dependabot config and this file itself. The agent token's missing `workflow`
+# Dependabot config and this file itself. The agent token's missing `workflows`
 # permission only covers .github/workflows/; this line covers the rest of .github.
 /.github/           @BoxBoxmari
