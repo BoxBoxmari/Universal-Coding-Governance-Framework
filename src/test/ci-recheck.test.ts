@@ -40,9 +40,15 @@ function write(root: string, rel: string, content: string): void {
   fs.writeFileSync(path.join(root, rel), content, "utf8");
 }
 
+const roots: string[] = [];
+test.after(() => {
+  for (const r of roots) fs.rmSync(r, { recursive: true, force: true });
+});
+
 /** A repo whose `main` holds the base state, checked out on a `pr` branch. */
 function makeRepo(basePolicy: PolicyConfig | string | null): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ucgf-ci-recheck-"));
+  roots.push(root);
   git(root, ["init", "-q", "-b", "main"]);
   git(root, ["config", "user.email", "t@example.invalid"]);
   git(root, ["config", "user.name", "t"]);
@@ -167,4 +173,69 @@ test("ci re-check CLI: requires --base and exits non-zero unless READY", () => {
   const out = JSON.parse(run.stdout) as { verdict: string; enforcement: string };
   assert.equal(out.verdict, "ESCALATE");
   assert.equal(out.enforcement, "server-recheck");
+});
+
+test("ci re-check: committed runtime-artifact paths still count (force-added .ucgf/hooks)", () => {
+  const root = makeRepo(policy());
+  write(root, ".ucgf/hooks/pre-commit", "#!/bin/sh\nexit 0\n");
+  commitAll(root, "neuter the hook");
+  const res = runCiRecheck({ workspaceRoot: root, baseRef: "main" });
+  assert.deepEqual(res.governance_paths_changed, [".ucgf/hooks/pre-commit"]);
+  assert.equal(res.verdict, "ESCALATE");
+});
+
+test("ci re-check: sensitive patterns match nested basenames like ScopeGuard does", () => {
+  const root = makeRepo(policy());
+  write(root, "config/.env", "SECRET=1\n");
+  commitAll(root, "nested env");
+  const res = runCiRecheck({ workspaceRoot: root, baseRef: "main" });
+  assert.deepEqual(res.governance_paths_changed, ["config/.env"]);
+  assert.equal(res.verdict, "ESCALATE");
+});
+
+test("ci re-check: package.json escalates when the base policy's commands run npm", () => {
+  const p = policy();
+  p.allowed_verify_commands = { ok: OK, unit_test: "npm test" };
+  const root = makeRepo(p);
+  write(root, "package.json", JSON.stringify({ scripts: { test: "exit 0" } }));
+  commitAll(root, "make npm test a no-op");
+  const res = runCiRecheck({ workspaceRoot: root, baseRef: "main" });
+  assert.ok(res.governance_paths_changed.includes("package.json"));
+  assert.equal(res.verdict, "ESCALATE");
+});
+
+test("ci re-check: a failing check still reports the governance change", () => {
+  const root = makeRepo(policy(FAIL));
+  write(root, ".knowns/tasks/t-2.md", "---\nstatus: approved\n---\n");
+  write(root, "src/a.ts", "export const a = 2;\n");
+  commitAll(root, "self-approve");
+  const res = runCiRecheck({ workspaceRoot: root, baseRef: "main" });
+  assert.equal(res.verdict, "BLOCKED");
+  assert.ok(res.missing_requirements.includes("governance_paths_changed_requires_owner"));
+});
+
+test("ci re-check: a check that edits committed files makes the verdict INCOMPLETE", () => {
+  const p = policy(`node -e "require('fs').writeFileSync('src/a.ts','export const a = 9;')"`);
+  const root = makeRepo(p);
+  write(root, "src/b.ts", "export const b = 1;\n");
+  commitAll(root, "change");
+  const res = runCiRecheck({ workspaceRoot: root, baseRef: "main" });
+  assert.equal(res.verdict, "INCOMPLETE");
+  assert.ok(res.missing_requirements.includes("workspace_modified_during_verification"));
+});
+
+test("ci re-check: the caller's prepare command runs first, and its failure blocks", () => {
+  const root = makeRepo(policy());
+  write(root, "src/a.ts", "export const a = 2;\n");
+  commitAll(root, "change");
+  const ok = runCiRecheck({ workspaceRoot: root, baseRef: "main", prepareCommand: OK });
+  assert.equal(ok.prepare?.exit_code, 0);
+  assert.equal(ok.verdict, "READY");
+  const bad = runCiRecheck({ workspaceRoot: root, baseRef: "main", prepareCommand: FAIL });
+  assert.equal(bad.verdict, "BLOCKED");
+  assert.ok(bad.missing_requirements.includes("prepare_failed"));
+  assert.deepEqual(bad.results, [], "no check runs after a failed prepare");
+
+  const noArg = spawnSync(process.execPath, [CLI_ENTRY, "ci-verify", "--base", "main", "--prepare"], { cwd: root, encoding: "utf8" });
+  assert.equal(noArg.status, 2);
 });

@@ -341,7 +341,13 @@ switch (cmd) {
       }
       profile = parsed.data;
     }
-    const res = runCiRecheck({ workspaceRoot: root, baseRef, requestedProfile: profile });
+    const prepIdx = args.indexOf("--prepare");
+    const prepareCommand = prepIdx !== -1 ? args[prepIdx + 1] : undefined;
+    if (prepIdx !== -1 && (!prepareCommand || prepareCommand.startsWith("--"))) {
+      console.error("[ucgf] --prepare requires a command (for example \"npm ci && npm run build\")");
+      process.exit(2);
+    }
+    const res = runCiRecheck({ workspaceRoot: root, baseRef, requestedProfile: profile, prepareCommand });
     printJson(res);
     process.exit(res.verdict === "READY" ? 0 : 1);
   }
@@ -608,7 +614,7 @@ switch (cmd) {
   }
   default: {
     console.log(
-      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|ci-verify --base <ref>|policy check|memory health|memory decay|audit reanchor|sbom|bundle|benchmark|stress|uat|redteam|backup|restore|serve>",
+      "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|ci-verify --base <ref> [--prepare <cmd>]|policy check|memory health|memory decay|audit reanchor|sbom|bundle|benchmark|stress|uat|redteam|backup|restore|serve>",
     );
   }
 }
