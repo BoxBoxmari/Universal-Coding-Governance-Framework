@@ -1,17 +1,18 @@
-# Place at .github/CODEOWNERS on main. GitHub reads CODEOWNERS from the PR's
-# base branch, so this file only takes effect once it is on main.
+# CODEOWNERS for UCGF. GitHub reads this file from the PR's
+# base branch, so a change here only takes effect once it is on main.
 #
 # Effect: with "Require review from Code Owners" on in the main ruleset, any PR
 # that touches a path below needs an approving review from @BoxBoxmari.
 # A PR author cannot approve their own PR, so this only binds the agent if the
-# agent pushes under an identity that is not @BoxBoxmari (see README.md, step 3).
+# agent pushes under an identity that is not @BoxBoxmari (roadmap #16, Phase 1:
+# the agent uses its own GitHub App token without the `workflows` permission).
 #
 
 # Tier 2: what CI executes. CI runs `npm ci` and the npm scripts from the PR's
 # own checkout, so a PR that edits these changes what the required checks
 # actually do without touching .github. Remove these two lines if reviewing
-# every dependency or script change is too much friction; the residual risk is
-# described in README.md.
+# every dependency or script change is too much friction; the trade-off is that
+# a PR could then change what CI executes without an owner review.
 /package.json       @BoxBoxmari
 /package-lock.json  @BoxBoxmari
 
