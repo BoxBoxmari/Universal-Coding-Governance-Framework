@@ -109,6 +109,7 @@ node dist/cli/index.js verify --profile STANDARD
 | `ucgf doctor` | Audit Node version, policy, SQLite integrity, Git/host hooks, external engine binaries, audit hash-chain, enforcement level |
 | `ucgf status` | Show project ID, Git SHA, Knowns counts, memory/synapse stats, last verified state |
 | `ucgf verify [--profile <PROFILE>]` | Run diff-bound verification gate, save evidence JSON, log audit & event |
+| `ucgf ci-verify --base <ref> [--profile <PROFILE>]` | Re-check committed changes since the merge base against the **base branch's** policy (for CI; see [Server-side re-check](#server-side-re-check-roadmap-16-phase-1)) |
 | `ucgf policy check` | Validate `.ucgf/policy.json` |
 | `ucgf memory health` | Check SQLite integrity and table statistics |
 | `ucgf memory decay` | Apply Ebbinghaus decay and prune weak synapses |
@@ -129,7 +130,7 @@ Measured locally on Node.js `v26.15.1` (Windows):
 
 | Suite | Result | Key Metrics |
 |---|---|---|
-| Unit / Contract / E2E (`npm test`) | **62/62 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark, POST-001..004, issue #1–#15, post-#17 gap and Phase 0 trust-boundary regression scenarios |
+| Unit / Contract / E2E (`npm test`) | **70/70 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark, POST-001..004, issue #1–#15, post-#17 gap, Phase 0 trust-boundary and Phase 1 CI re-check scenarios |
 | Offline Zero-Egress (`npm run test:offline`) | **PASS** | `0` outbound attempts across `fetch`, `http`, `https`, `net`, `dns` |
 | Stress Test (`npm run stress`) | **6/6 PASS** | `7.84s` total, `93.16 MB` peak RSS, `27.13 MB` heap used |
 | ↳ `sqlite_memory_write_fts` | 400 ops | `122.6 ops/s`, p50 `7.75ms`, p95 `12.44ms`, `integrity=ok` |
@@ -190,6 +191,60 @@ npm run bundle  # Generates .ucgf/release/ucgf-windows-offline/ + install-ucgf.p
 
 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs `verify-and-package` on `windows-latest` and `verify-cross-platform` on `ubuntu-latest` and `macos-latest` (Node.js 24) for every push to `main`/`master` and every pull request:
 `npm ci` → `typecheck` → `build` → `test` → `test:offline` → `stress` → `uat` → `security:redteam` → `benchmark` → `sbom` → `bundle` (Windows only) → `verify --profile STANDARD` → upload release & audit artifacts.
+
+---
+
+## Server-side re-check (roadmap #16, Phase 1)
+
+A local verdict for HIGH_RISK/CRITICAL is `advisory-local`: an agent with shell access can rewrite `.ucgf/policy.json` or self-approve a task. `ucgf ci-verify` is the re-check that runs outside the agent's reach. It never reads the PR's own policy, task approvals or evidence:
+
+- the policy comes from the merge base (`git show <merge-base>:.ucgf/policy.json`), or the default policy if the base has none;
+- the changed set is `git diff <merge-base>..HEAD`, and only the base policy's commands run;
+- a PR that changes a governance path (the governance floor plus the base policy's `sensitive_paths`: policy, `.knowns/tasks/**`, host hook configs, `.github/**`, ...) ends in `ESCALATE` with `governance_paths_changed_requires_owner`, because those are the inputs a hijacked agent would forge;
+- a dirty work tree, an unknown base or an invalid base policy ends in `INCOMPLETE`; nothing runs without a valid base policy.
+
+Exit code is `0` only for `READY`. Output carries `"enforcement": "server-recheck"`.
+
+The re-check is only an anchor if the code that runs it does not come from the PR. Build UCGF from the base branch (or install a pinned release) and run it against the PR checkout. Example job for this repository (`pull_request` runs the PR's own copy of the workflow file, so this file must itself be protected by CODEOWNERS, an agent token without the `workflows` permission, and a ruleset that requires the `ucgf-recheck` check from GitHub Actions):
+
+```yaml
+name: UCGF re-check
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ucgf-recheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the base branch (trusted UCGF build)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: ucgf-base
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build UCGF from the base branch
+        working-directory: ucgf-base
+        run: npm ci && npm run build
+      - name: Install and build the pull request (needed by this repo's checks)
+        working-directory: pr
+        run: npm ci && npm run build
+      - name: Re-check against the base branch policy
+        working-directory: pr
+        run: |
+          git fetch --no-tags origin ${{ github.event.pull_request.base.sha }}
+          node ../ucgf-base/dist/cli/index.js ci-verify --base ${{ github.event.pull_request.base.sha }}
+```
+
+Build output and `node_modules` must be git-ignored, or the work tree is not clean. PRs that touch governance paths, including this workflow, need the owner to merge them (code-owner review or the owner's pull-request bypass).
 
 ---
 

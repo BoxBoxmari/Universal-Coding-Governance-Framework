@@ -32,6 +32,18 @@ export class PolicyError extends Error {
   }
 }
 
+/** Validate raw policy JSON (already parsed) against the policy schema. */
+export function parsePolicy(raw: unknown): PolicyConfig {
+  const parsed = PolicySchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new PolicyError(
+      `Policy schema validation failed: ${parsed.error.message}`,
+      "POLICY_INVALID_SCHEMA",
+    );
+  }
+  return parsed.data;
+}
+
 export function loadPolicy(projectRoot: string): PolicyConfig {
   const policyPath = path.join(projectRoot, ".ucgf", "policy.json");
   if (!fs.existsSync(policyPath)) {
@@ -46,12 +58,5 @@ export function loadPolicy(projectRoot: string): PolicyConfig {
       "POLICY_INVALID_JSON",
     );
   }
-  const parsed = PolicySchema.safeParse(raw);
-  if (!parsed.success) {
-    throw new PolicyError(
-      `Policy schema validation failed: ${parsed.error.message}`,
-      "POLICY_INVALID_SCHEMA",
-    );
-  }
-  return parsed.data;
+  return parsePolicy(raw);
 }

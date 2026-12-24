@@ -83,60 +83,10 @@ export function runVerifyGate(params: {
   if (invalidRequested) missing.push(`invalid_risk_profile:${String(params.requestedProfile)}`);
   const timeoutMs = params.timeoutMs ?? 120_000;
 
-  for (const checkName of checksToRun) {
-    const cmd = params.policy.allowed_verify_commands[checkName];
-    if (!cmd) {
-      missing.push(`unknown_or_disallowed_check:${checkName}`);
-      continue;
-    }
-
-    const start = Date.now();
-    // issue #13: large check output must not be misreported as a failed check
-    // (execSync's 1 MiB default throws ENOBUFS), and timeouts/signals are
-    // inconclusive rather than failures.
-    const res = spawnSync(cmd, {
-      cwd: params.workspaceRoot,
-      shell: true,
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const tail = `${res.stdout ?? ""}\n${res.stderr ?? ""}\n${res.error?.message ?? ""}`.slice(-500);
-    let status: CheckExecutionResult["status"];
-    let exitCode: number;
-    if (res.error) {
-      const code = (res.error as NodeJS.ErrnoException).code;
-      if (code === "ETIMEDOUT") {
-        status = "timeout";
-        exitCode = -1;
-        inconclusive.push(`check_timeout:${checkName}`);
-      } else if (code === "ENOBUFS") {
-        status = "output_overflow";
-        exitCode = -1;
-        inconclusive.push(`check_output_overflow:${checkName}`);
-      } else {
-        status = "failed";
-        exitCode = 1;
-      }
-    } else if (res.signal) {
-      status = "signaled";
-      exitCode = -1;
-      inconclusive.push(`check_signaled:${checkName}:${res.signal}`);
-    } else {
-      exitCode = res.status ?? 1;
-      status = exitCode === 0 ? "passed" : "failed";
-    }
-    results.push({
-      name: checkName,
-      command: cmd,
-      exit_code: exitCode,
-      duration_ms: Date.now() - start,
-      output_tail: tail,
-      status,
-    });
-  }
+  const run = runPolicyChecks(checksToRun, params.policy, params.workspaceRoot, timeoutMs);
+  results.push(...run.results);
+  missing.push(...run.missing);
+  inconclusive.push(...run.inconclusive);
 
   const diffAfter = getDiffSha256(params.workspaceRoot);
   let verdict: Verdict = "READY";
@@ -203,4 +153,76 @@ export function runVerifyGate(params: {
   );
 
   return payload;
+}
+
+/**
+ * Run the named checks with the commands the given policy allows. Shared by the
+ * local verify gate and the CI re-check (roadmap #16, Phase 1), which passes
+ * the base branch's policy so a PR can never choose which commands run.
+ */
+export function runPolicyChecks(
+  checkNames: readonly string[],
+  policy: PolicyConfig,
+  cwd: string,
+  timeoutMs: number,
+): { results: CheckExecutionResult[]; missing: string[]; inconclusive: string[] } {
+  const results: CheckExecutionResult[] = [];
+  const missing: string[] = [];
+  const inconclusive: string[] = [];
+  for (const checkName of checkNames) {
+    const cmd = policy.allowed_verify_commands[checkName];
+    if (!cmd) {
+      missing.push(`unknown_or_disallowed_check:${checkName}`);
+      continue;
+    }
+
+    const start = Date.now();
+    // issue #13: large check output must not be misreported as a failed check
+    // (execSync's 1 MiB default throws ENOBUFS), and timeouts/signals are
+    // inconclusive rather than failures.
+    const res = spawnSync(cmd, {
+      cwd: cwd,
+      shell: true,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const tail = `${res.stdout ?? ""}\n${res.stderr ?? ""}\n${res.error?.message ?? ""}`.slice(-500);
+    let status: CheckExecutionResult["status"];
+    let exitCode: number;
+    if (res.error) {
+      const code = (res.error as NodeJS.ErrnoException).code;
+      if (code === "ETIMEDOUT") {
+        status = "timeout";
+        exitCode = -1;
+        inconclusive.push(`check_timeout:${checkName}`);
+      } else if (code === "ENOBUFS") {
+        status = "output_overflow";
+        exitCode = -1;
+        inconclusive.push(`check_output_overflow:${checkName}`);
+      } else {
+        status = "failed";
+        exitCode = 1;
+      }
+    } else if (res.signal) {
+      status = "signaled";
+      exitCode = -1;
+      inconclusive.push(`check_signaled:${checkName}:${res.signal}`);
+    } else {
+      exitCode = res.status ?? 1;
+      status = exitCode === 0 ? "passed" : "failed";
+    }
+    results.push({
+      name: checkName,
+      command: cmd,
+      exit_code: exitCode,
+      duration_ms: Date.now() - start,
+      output_tail: tail,
+      status,
+    });
+  }
+
+  return { results, missing, inconclusive };
 }
