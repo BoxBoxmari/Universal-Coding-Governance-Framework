@@ -228,7 +228,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: pr
-          fetch-depth: 0
+          fetch-depth: 0 # full history, so the base commit is already present
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -239,7 +239,6 @@ jobs:
       - name: Re-check against the base branch policy
         working-directory: pr
         run: |
-          git fetch --no-tags "${{ github.server_url }}/${{ github.repository }}" ${{ github.event.pull_request.base.sha }}
           node ../ucgf-base/dist/cli/index.js ci-verify \
             --base ${{ github.event.pull_request.base.sha }} \
             --prepare "npm ci && npm run build"

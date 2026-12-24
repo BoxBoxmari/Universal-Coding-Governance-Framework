@@ -196,6 +196,7 @@ test("ci re-check: sensitive patterns match nested basenames like ScopeGuard doe
 test("ci re-check: package.json escalates when the base policy's commands run npm", () => {
   const p = policy();
   p.allowed_verify_commands = { ok: OK, unit_test: "npm test" };
+  p.required_checks_by_profile.STANDARD = ["unit_test"];
   const root = makeRepo(p);
   write(root, "package.json", JSON.stringify({ scripts: { test: "exit 0" } }));
   commitAll(root, "make npm test a no-op");
@@ -225,10 +226,16 @@ test("ci re-check: a check that edits committed files makes the verdict INCOMPLE
 });
 
 test("ci re-check: the caller's prepare command runs first, and its failure blocks", () => {
-  const root = makeRepo(policy());
+  // The check passes only if prepare already ran: it needs prepare's marker,
+  // and removes it so the tree is clean again afterwards.
+  const root = makeRepo(policy(`node -e "const f=require('fs');if(!f.existsSync('PREP_MARK'))process.exit(5);f.unlinkSync('PREP_MARK')"`));
   write(root, "src/a.ts", "export const a = 2;\n");
   commitAll(root, "change");
-  const ok = runCiRecheck({ workspaceRoot: root, baseRef: "main", prepareCommand: OK });
+  const ok = runCiRecheck({
+    workspaceRoot: root,
+    baseRef: "main",
+    prepareCommand: `node -e "require('fs').writeFileSync('PREP_MARK','x')"`,
+  });
   assert.equal(ok.prepare?.exit_code, 0);
   assert.equal(ok.verdict, "READY");
   const bad = runCiRecheck({ workspaceRoot: root, baseRef: "main", prepareCommand: FAIL });
