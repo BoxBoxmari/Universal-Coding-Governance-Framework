@@ -130,7 +130,7 @@ Measured locally on Node.js `v26.15.1` (Windows):
 
 | Suite | Result | Key Metrics |
 |---|---|---|
-| Unit / Contract / E2E (`npm test`) | **76/76 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark, POST-001..004, issue #1–#15, post-#17 gap, Phase 0 trust-boundary and Phase 1 CI re-check scenarios |
+| Unit / Contract / E2E (`npm test`) | **77/77 PASS** | Covers kernel, SQLite, adapters, AST, verifier, offline, MCP stdio, SBOM, benchmark, POST-001..004, issue #1–#15, post-#17 gap, Phase 0 trust-boundary and Phase 1 CI re-check scenarios |
 | Offline Zero-Egress (`npm run test:offline`) | **PASS** | `0` outbound attempts across `fetch`, `http`, `https`, `net`, `dns` |
 | Stress Test (`npm run stress`) | **6/6 PASS** | `7.84s` total, `93.16 MB` peak RSS, `27.13 MB` heap used |
 | ↳ `sqlite_memory_write_fts` | 400 ops | `122.6 ops/s`, p50 `7.75ms`, p95 `12.44ms`, `integrity=ok` |
@@ -241,7 +241,11 @@ jobs:
         run: |
           node ../ucgf-base/dist/cli/index.js ci-verify \
             --base ${{ github.event.pull_request.base.sha }} \
-            --prepare "npm ci && npm run build"
+            --prepare "npm ci && npm run build" > "$RUNNER_TEMP/ucgf-recheck.json" || status=$?
+          cat "$RUNNER_TEMP/ucgf-recheck.json"
+          # Fail closed even if the base build predates ci-verify.
+          jq -e '.enforcement == "server-recheck" and .verdict == "READY"' "$RUNNER_TEMP/ucgf-recheck.json" > /dev/null
+          exit "${status:-0}"
 ```
 
 Build output and `node_modules` must be git-ignored, or the work tree is not clean. PRs that touch governance paths, including this workflow, need the owner to merge them (code-owner review or the owner's pull-request bypass).

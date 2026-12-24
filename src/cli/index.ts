@@ -613,8 +613,13 @@ switch (cmd) {
     break;
   }
   default: {
-    console.log(
+    // An unknown command must fail: a CI step that calls a command this build
+    // does not have (for example `ci-verify` on an older release) would
+    // otherwise pass as green.
+    console.error(`[ucgf] unknown command: ${JSON.stringify(cmd)}`);
+    console.error(
       "Usage: ucgf <init|connect|sync|compile-rules|install-hooks|doctor|status|verify|ci-verify --base <ref> [--prepare <cmd>]|policy check|memory health|memory decay|audit reanchor|sbom|bundle|benchmark|stress|uat|redteam|backup|restore|serve>",
     );
+    process.exit(2);
   }
 }

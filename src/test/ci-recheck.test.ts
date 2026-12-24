@@ -246,3 +246,9 @@ test("ci re-check: the caller's prepare command runs first, and its failure bloc
   const noArg = spawnSync(process.execPath, [CLI_ENTRY, "ci-verify", "--base", "main", "--prepare"], { cwd: root, encoding: "utf8" });
   assert.equal(noArg.status, 2);
 });
+
+test("CLI: an unknown command exits non-zero instead of printing usage and passing", () => {
+  const res = spawnSync(process.execPath, [CLI_ENTRY, "no-such-command"], { encoding: "utf8" });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /unknown command/);
+});
