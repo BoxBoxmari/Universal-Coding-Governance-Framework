@@ -10,7 +10,7 @@ export function getProjectId(workspaceRoot: string): string {
   return `proj_${createHash("sha256").update(normalized).digest("hex").slice(0, 12)}`;
 }
 
-function runGit(workspaceRoot: string, args: string[]): string | null {
+export function runGit(workspaceRoot: string, args: string[]): string | null {
   try {
     return execFileSync("git", args, {
       cwd: workspaceRoot,
