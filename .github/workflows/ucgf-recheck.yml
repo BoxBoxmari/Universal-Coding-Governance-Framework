@@ -1,0 +1,34 @@
+name: UCGF re-check
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ucgf-recheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the base branch (trusted UCGF build)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: ucgf-base
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build UCGF from the base branch
+        working-directory: ucgf-base
+        run: npm ci && npm run build
+      - name: Install and build the pull request (needed by this repo's checks)
+        working-directory: pr
+        run: npm ci && npm run build
+      - name: Re-check against the base branch policy
+        working-directory: pr
+        run: |
+          git fetch --no-tags origin ${{ github.event.pull_request.base.sha }}
+          node ../ucgf-base/dist/cli/index.js ci-verify --base ${{ github.event.pull_request.base.sha }}
